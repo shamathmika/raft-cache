@@ -2,6 +2,7 @@ package com.distributed.cache.store;
 
 import com.distributed.cache.eviction.EvictionPolicy;
 import com.distributed.cache.eviction.MLEvictionPolicy;
+import com.distributed.cache.eviction.MLPrediction;
 import com.distributed.cache.raft.LogEntry;
 import com.distributed.cache.raft.LogEntryType;
 import com.distributed.cache.raft.ReadIndexManager;
@@ -11,14 +12,19 @@ import com.distributed.cache.replication.RaftLog;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Key-value store state machine that integrates with Raft consensus.
@@ -28,7 +34,9 @@ import java.util.concurrent.TimeUnit;
  */
 public class KeyValueStore {
     private static final Logger logger = LoggerFactory.getLogger(KeyValueStore.class);
-    private static final int MAX_CACHE_SIZE = 1000;  // Maximum cache entries before eviction
+    private static final int DEFAULT_MAX_CACHE_SIZE = 1000;
+    private static final double EVICTION_BATCH_RATIO = 0.1;
+    private static final int EVICTION_HISTORY_SIZE = 20;
 
     private final ConcurrentHashMap<String, String> data;
     private final Map<String, Long> lastAppliedSequence;
@@ -38,10 +46,12 @@ public class KeyValueStore {
     private int currentTerm;
     private final AccessTracker accessTracker;
     private ReadIndexManager readIndexManager;
-    private RaftNode raftNode;  // For checking read lease
+    private RaftNode raftNode;
     private final ScheduledExecutorService scheduler;
-    private EvictionPolicy evictionPolicy;  // Cache eviction strategy
-    private long evictionCount = 0;  // Track total evictions
+    private final EvictionPolicy evictionPolicy;
+    private final int maxCacheSize;
+    private final Deque<Map<String, Object>> recentEvictions = new ConcurrentLinkedDeque<>();
+    private final AtomicLong evictionCount = new AtomicLong();
 
     public KeyValueStore(String nodeId, RaftLog raftLog) {
         this.nodeId = nodeId;
@@ -53,13 +63,39 @@ public class KeyValueStore {
         this.accessTracker = new AccessTracker();
         this.accessTracker.start();
         this.scheduler = Executors.newScheduledThreadPool(1);
-        // readIndexManager will be set after RaftNode is fully initialized
-
-        // Initialize ML-based eviction policy
+        this.maxCacheSize = resolveMaxCacheSize();
         this.evictionPolicy = new MLEvictionPolicy(accessTracker);
 
         logger.info("KeyValueStore initialized for node {} with ML-based eviction (max size: {})",
-                nodeId, MAX_CACHE_SIZE);
+                nodeId, maxCacheSize);
+    }
+
+    /**
+     * Cache capacity, overridable with -Dcache.max.size or CACHE_MAX_SIZE.
+     */
+    private static int resolveMaxCacheSize() {
+        String configured = System.getProperty("cache.max.size", System.getenv("CACHE_MAX_SIZE"));
+        if (configured != null && !configured.isBlank()) {
+            try {
+                int size = Integer.parseInt(configured.trim());
+                if (size > 0) {
+                    return size;
+                }
+                logger.warn("Ignoring non-positive cache size '{}'", configured);
+            } catch (NumberFormatException e) {
+                logger.warn("Ignoring invalid cache size '{}'", configured);
+            }
+        }
+        return DEFAULT_MAX_CACHE_SIZE;
+    }
+
+    /**
+     * Feed an access to both the statistics tracker used by the model and the
+     * eviction policy's own bookkeeping.
+     */
+    private void recordAccess(String key) {
+        accessTracker.recordAccess(key);
+        evictionPolicy.recordAccess(key);
     }
 
     /**
@@ -108,25 +144,18 @@ public class KeyValueStore {
 
         logger.debug("PUT request: key='{}', value='{}', clientId='{}', seq={}", key, value, clientId, sequenceNumber);
 
-        // Create command
         KeyValueCommand command = KeyValueCommand.put(key, value, clientId, sequenceNumber);
 
-        // Create log entry
         long nextIndex = raftLog.getLastIndex() + 1;
         LogEntry entry = new LogEntry(nextIndex, this.currentTerm, command.toJson(), LogEntryType.COMMAND);
-
-        // Append to log
         raftLog.append(entry);
 
-        // Wait for commit in a background thread
         CompletableFuture<String> future = new CompletableFuture<>();
         CompletableFuture.runAsync(() -> {
             try {
-                // Poll until entry is committed
-                long deadline = System.currentTimeMillis() + 5000; // 5 second timeout
+                long deadline = System.currentTimeMillis() + 5000;
                 while (System.currentTimeMillis() < deadline) {
                     if (raftLog.getCommitIndex() >= nextIndex) {
-                        // Entry is committed, apply it
                         applyCommand(entry);
                         future.complete(value);
                         return;
@@ -154,9 +183,8 @@ public class KeyValueStore {
     public String get(String key) {
         String value = data.get(key);
 
-        // Record access for ML-based eviction
         if (value != null) {
-            accessTracker.recordAccess(key);
+            recordAccess(key);
         }
 
         logger.debug("GET request (unsafe): key='{}', value='{}'", key, value);
@@ -173,24 +201,17 @@ public class KeyValueStore {
      */
     public CompletableFuture<String> getSafe(String key) {
         if (readIndexManager == null) {
-            // Fallback to unsafe read if ReadIndexManager not initialized
             logger.warn("ReadIndexManager not initialized, using unsafe read");
             return CompletableFuture.completedFuture(get(key));
         }
 
-        // Step 1: Confirm leadership and get readIndex
         return readIndexManager.confirmReadIndex()
-            .thenCompose(readIndex -> {
-                // Step 2: Wait for state machine to apply up to readIndex
-                return waitForApplied(readIndex);
-            })
+            .thenCompose(this::waitForApplied)
             .thenApply(readIndex -> {
-                // Step 3: Read from local state
                 String value = data.get(key);
 
-                // Record access for ML-based eviction
                 if (value != null) {
-                    accessTracker.recordAccess(key);
+                    recordAccess(key);
                 }
 
                 logger.debug("GET request (safe): key='{}', value='{}', readIndex={}", key, value, readIndex);
@@ -208,37 +229,31 @@ public class KeyValueStore {
     public CompletableFuture<String> get(String key, ReadConsistency consistency) {
         switch (consistency) {
             case STRONG:
-                // Use ReadIndex protocol - confirms leadership via heartbeat
                 return getSafe(key);
 
             case LEASE:
-                // Use lease if valid, otherwise fall back to STRONG
                 if (raftNode != null && raftNode.hasValidReadLease()) {
-                    // Fast path: lease is valid, read locally
                     String value = data.get(key);
                     if (value != null) {
-                        accessTracker.recordAccess(key);
+                        recordAccess(key);
                     }
                     logger.debug("GET request (lease): key='{}', value='{}', leaseRemaining={}ms",
                                key, value, raftNode.getLeaseRemainingMs());
                     return CompletableFuture.completedFuture(value);
                 } else {
-                    // Lease not valid, fall back to STRONG
                     logger.debug("GET request (lease -> strong): lease not valid, using ReadIndex");
                     return getSafe(key);
                 }
 
             case EVENTUAL:
-                // Fastest: read locally without any checks (may be stale)
                 String value = data.get(key);
                 if (value != null) {
-                    accessTracker.recordAccess(key);
+                    recordAccess(key);
                 }
                 logger.debug("GET request (eventual): key='{}', value='{}'", key, value);
                 return CompletableFuture.completedFuture(value);
 
             default:
-                // Should never happen, but default to STRONG for safety
                 logger.warn("Unknown consistency level {}, defaulting to STRONG", consistency);
                 return getSafe(key);
         }
@@ -253,7 +268,6 @@ public class KeyValueStore {
     private CompletableFuture<Long> waitForApplied(long targetIndex) {
         CompletableFuture<Long> future = new CompletableFuture<>();
 
-        // Schedule periodic checks
         scheduler.scheduleAtFixedRate(() -> {
             try {
                 long lastApplied = raftLog.getLastApplied();
@@ -265,7 +279,6 @@ public class KeyValueStore {
             }
         }, 0, 10, TimeUnit.MILLISECONDS);
 
-        // Set timeout
         scheduler.schedule(() -> {
             if (!future.isDone()) {
                 future.completeExceptionally(
@@ -293,25 +306,18 @@ public class KeyValueStore {
 
         logger.debug("DELETE request: key='{}', clientId='{}', seq={}", key, clientId, sequenceNumber);
 
-        // Create command
         KeyValueCommand command = KeyValueCommand.delete(key, clientId, sequenceNumber);
 
-        // Create log entry
         long nextIndex = raftLog.getLastIndex() + 1;
         LogEntry entry = new LogEntry(nextIndex, this.currentTerm, command.toJson(), LogEntryType.COMMAND);
-
-        // Append to log
         raftLog.append(entry);
 
-        // Wait for commit in a background thread
         CompletableFuture<Boolean> future = new CompletableFuture<>();
         CompletableFuture.runAsync(() -> {
             try {
-                // Poll until entry is committed
-                long deadline = System.currentTimeMillis() + 5000; // 5 second timeout
+                long deadline = System.currentTimeMillis() + 5000;
                 while (System.currentTimeMillis() < deadline) {
                     if (raftLog.getCommitIndex() >= nextIndex) {
-                        // Entry is committed, apply it
                         applyCommand(entry);
                         future.complete(true);
                         return;
@@ -348,7 +354,6 @@ public class KeyValueStore {
         try {
             KeyValueCommand command = KeyValueCommand.fromJson(entry.getCommand());
 
-            // Check for duplicate (already applied)
             Long lastSeq = lastAppliedSequence.get(command.getClientId());
             if (lastSeq != null && lastSeq >= command.getSequenceNumber()) {
                 logger.debug("Skipping duplicate command: clientId='{}', seq={} (already applied seq={})",
@@ -356,26 +361,24 @@ public class KeyValueStore {
                 return;
             }
 
-            // Apply command based on type
             switch (command.getType()) {
                 case PUT:
-                    // Check if eviction is needed before adding new key
                     if (!data.containsKey(command.getKey())) {
                         checkAndEvict();
                     }
                     data.put(command.getKey(), command.getValue());
-                    accessTracker.recordAccess(command.getKey());  // Record access on write too
+                    recordAccess(command.getKey());
                     logger.info("Applied PUT: key='{}', value='{}'", command.getKey(), command.getValue());
                     break;
 
                 case DELETE:
                     data.remove(command.getKey());
-                    accessTracker.removeKey(command.getKey());  // Remove from access tracking
+                    accessTracker.removeKey(command.getKey());
+                    evictionPolicy.onEvicted(command.getKey());
                     logger.info("Applied DELETE: key='{}'", command.getKey());
                     break;
 
                 case GET:
-                    // GET doesn't modify state, just log it
                     logger.debug("Applied GET: key='{}'", command.getKey());
                     break;
 
@@ -383,10 +386,7 @@ public class KeyValueStore {
                     logger.warn("Unknown command type: {}", command.getType());
             }
 
-            // Update last applied sequence for this client
             lastAppliedSequence.put(command.getClientId(), command.getSequenceNumber());
-
-            // Update last applied index
             raftLog.setLastApplied(entry.getIndex());
 
         } catch (Exception e) {
@@ -449,41 +449,68 @@ public class KeyValueStore {
     }
 
     /**
-     * Check if cache size exceeds maximum and evict keys if necessary.
+     * Make room for a new key once the cache is at capacity.
      */
     private void checkAndEvict() {
-        if (data.size() >= MAX_CACHE_SIZE) {
-            // Evict 10% of cache to make room
-            int numToEvict = (int) (MAX_CACHE_SIZE * 0.1);
-
-            logger.info("Cache full ({}/{}), evicting {} keys using {} policy",
-                    data.size(), MAX_CACHE_SIZE, numToEvict, evictionPolicy.getPolicyName());
-
-            List<String> keysToEvict = evictionPolicy.selectKeysToEvict(new HashMap<>(data), numToEvict);
-
-            for (String key : keysToEvict) {
-                data.remove(key);
-                evictionCount++;
-            }
-
-            logger.info("Evicted {} keys, cache size now: {}", keysToEvict.size(), data.size());
+        if (data.size() < maxCacheSize) {
+            return;
         }
+
+        int numToEvict = Math.max(1, (int) (maxCacheSize * EVICTION_BATCH_RATIO));
+        String policyName = evictionPolicy.getPolicyName();
+
+        logger.info("Cache full ({}/{}), evicting {} keys using {} policy",
+                data.size(), maxCacheSize, numToEvict, policyName);
+
+        List<String> keysToEvict = evictionPolicy.selectKeysToEvict(new HashMap<>(data), numToEvict);
+        long timestamp = System.currentTimeMillis();
+
+        for (String key : keysToEvict) {
+            data.remove(key);
+            accessTracker.removeKey(key);
+            evictionPolicy.onEvicted(key);
+            evictionCount.incrementAndGet();
+
+            recentEvictions.addLast(Map.of("key", key, "policy", policyName, "timestamp", timestamp));
+            while (recentEvictions.size() > EVICTION_HISTORY_SIZE) {
+                recentEvictions.pollFirst();
+            }
+        }
+
+        logger.info("Evicted {} keys, cache size now: {}", keysToEvict.size(), data.size());
+    }
+
+    public String getEvictionPolicyName() {
+        return evictionPolicy.getPolicyName();
     }
 
     /**
-     * Get cache statistics including eviction info.
+     * Score the resident keys with the eviction policy without evicting them.
      */
+    public List<MLPrediction> previewEvictionCandidates() {
+        if (evictionPolicy instanceof MLEvictionPolicy mlPolicy) {
+            List<MLPrediction> predictions = mlPolicy.predict(data.keySet());
+            predictions.sort(Comparator.comparingDouble(MLPrediction::getProbability));
+            return predictions;
+        }
+        return List.of();
+    }
+
     public Map<String, Object> getStats() {
         Map<String, Object> stats = new HashMap<>();
         stats.put("cacheSize", data.size());
-        stats.put("maxCacheSize", MAX_CACHE_SIZE);
-        stats.put("evictionCount", evictionCount);
+        stats.put("maxCacheSize", maxCacheSize);
+        stats.put("evictionCount", evictionCount.get());
         stats.put("evictionPolicy", evictionPolicy.getPolicyName());
+        stats.put("recentEvictions", new ArrayList<>(recentEvictions));
+        stats.put("trackedKeys", accessTracker.getTrackedKeyCount());
 
-        // Add ML availability if using ML policy
-        if (evictionPolicy instanceof MLEvictionPolicy) {
-            MLEvictionPolicy mlPolicy = (MLEvictionPolicy) evictionPolicy;
+        if (evictionPolicy instanceof MLEvictionPolicy mlPolicy) {
             stats.put("mlServiceAvailable", mlPolicy.isMLAvailable());
+            Map<String, Object> modelInfo = mlPolicy.getModelInfo();
+            if (modelInfo != null) {
+                stats.put("model", modelInfo);
+            }
         }
 
         return stats;

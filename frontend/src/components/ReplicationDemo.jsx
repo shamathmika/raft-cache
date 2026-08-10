@@ -10,7 +10,6 @@ const ReplicationDemo = ({ nodes }) => {
   const [eventLog, setEventLog] = useState([])
   const [highlightedIndex, setHighlightedIndex] = useState(null)
 
-  // Slow demo state
   const [slowDemoActive, setSlowDemoActive] = useState(false)
   const [slowDemoStep, setSlowDemoStep] = useState(0)
   const [slowDemoKey, setSlowDemoKey] = useState('')
@@ -109,7 +108,6 @@ const ReplicationDemo = ({ nodes }) => {
       const testKey = `demo-${Date.now()}`
       const testValue = `replicated-value-${Math.random().toString(36).substr(2, 6)}`
 
-      // Step 1: Show current state
       addEvent('Step 1: Checking current log state...', 'info')
       await sleep(1000)
 
@@ -117,7 +115,6 @@ const ReplicationDemo = ({ nodes }) => {
       addEvent(`Leader has ${beforeState.data.lastLogIndex} log entries, commitIndex=${beforeState.data.commitIndex}`, 'info')
       await sleep(1500)
 
-      // Step 2: Send write to leader
       setDemoStep(2)
       addEvent(`Step 2: Sending write to leader: ${testKey} = ${testValue}`, 'warning')
       await sleep(500)
@@ -133,7 +130,6 @@ const ReplicationDemo = ({ nodes }) => {
       }
       await sleep(1000)
 
-      // Step 3: Show replication happening
       setDemoStep(3)
       addEvent('Step 3: Leader replicating to followers via AppendEntries...', 'info')
       await sleep(500)
@@ -163,7 +159,6 @@ const ReplicationDemo = ({ nodes }) => {
         await sleep(500)
       }
 
-      // Step 4: Show commit
       setDemoStep(4)
       await sleep(1000)
       const afterState = await axios.get(`${baseUrl}/raft/replication-state`)
@@ -185,7 +180,8 @@ const ReplicationDemo = ({ nodes }) => {
     }
   }
 
-  // Slow visual demo (simulated for clear visualization)
+  // Animated walkthrough of the replication path; the cluster is only
+  // written to at the final step.
   const runSlowDemo = async () => {
     if (!leader) {
       addEvent('No leader available!', 'error')
@@ -211,16 +207,13 @@ const ReplicationDemo = ({ nodes }) => {
     setSlowDemoKey(testKey)
     setSlowDemoValue(testValue)
 
-    // Step 0: Initial state
     addEvent('Starting replication demo...', 'info')
     await sleep(1500)
 
-    // Step 1: Client sends write request
     setSlowDemoStep(1)
     addEvent(`Step 1: Client sends PUT request: ${testKey}`, 'warning')
     await sleep(2000)
 
-    // Step 2: Leader receives and appends to log
     setSlowDemoStep(2)
     addEvent('Step 2: Leader receives request and appends to local log', 'info')
     await sleep(1000)
@@ -230,7 +223,6 @@ const ReplicationDemo = ({ nodes }) => {
     addEvent('Leader votes: 1/3', 'info')
     await sleep(1500)
 
-    // Step 3: Leader sends AppendEntries to BOTH followers IN PARALLEL
     setSlowDemoStep(3)
     addEvent('Step 3: Leader sends AppendEntries RPC to ALL followers in PARALLEL', 'warning')
     await sleep(500)
@@ -248,7 +240,6 @@ const ReplicationDemo = ({ nodes }) => {
     addEvent('✓ node3 received entry', 'success')
     await sleep(1000)
 
-    // Step 4: Followers send ACKs back (also in parallel)
     setSlowDemoStep(4)
     addEvent('Step 4: Followers send ACK responses back to Leader', 'warning')
     setAnimatingArrow('ack')  // Reverse arrows for ACK
@@ -269,7 +260,6 @@ const ReplicationDemo = ({ nodes }) => {
     setAnimatingArrow(null)
     await sleep(1500)
 
-    // Step 5: Commit decision
     setSlowDemoStep(5)
     addEvent('Step 5: Leader decides to COMMIT (majority achieved)', 'warning')
     await sleep(1000)
@@ -280,7 +270,6 @@ const ReplicationDemo = ({ nodes }) => {
     addEvent('→ Leader applies entry to state machine', 'info')
     await sleep(1500)
 
-    // Step 6: Commit propagation to followers
     setSlowDemoStep(6)
     addEvent('Step 6: Leader notifies followers of commit via next heartbeat', 'info')
     await sleep(1000)
@@ -290,7 +279,6 @@ const ReplicationDemo = ({ nodes }) => {
     addEvent('✓ Entry applied to cache on ALL nodes', 'success')
     await sleep(1500)
 
-    // Step 7: Actually write to the cluster
     setSlowDemoStep(7)
     addEvent('Step 7: Performing actual write to cluster...', 'info')
     try {

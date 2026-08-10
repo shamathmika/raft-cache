@@ -1,246 +1,138 @@
 # ML-Based Cache Eviction Service
 
-This service provides machine learning-based predictions for cache eviction decisions in the Raft-based distributed cache.
+Scores the keys resident in the Raft cache with a RandomForest classifier and
+returns, for each key, the probability that it will be requested again. The
+cache evicts the lowest scoring keys.
 
-## Overview
+## How the model is trained
 
-The ML service uses a Random Forest classifier to predict which cache keys are most likely to be accessed in the near future. Keys with the lowest probability of being accessed are recommended for eviction.
+`train_model.py` does not use recorded production traffic; it simulates it. The
+generator in `workload.py` produces request traces where:
 
-## Features
+- key popularity follows a **Zipf law** (`p(rank) ∝ 1 / rank^s`), which is how
+  real cache traffic is distributed - a handful of keys serve most requests
+- the popularity ranking **churns** periodically, so no key stays hot forever
+- ~8% of requests are **one-hit wonders**, keys touched once and never again;
+  these are exactly the keys LRU keeps and should not
+- rows are sampled only from keys a **bounded cache** would still be holding
 
-- **Access Pattern Analysis**: Analyzes historical access patterns including:
-  - Hours since last access
-  - Access count in last hour
-  - Access count in last day
-  - Key hash (for key-specific patterns)
-  - Hour of day (temporal patterns)
-  - Day of week (weekly patterns)
+A sample is labelled `1` when the key is requested again within the next
+`cache_capacity` requests, i.e. before the cache would have dropped it anyway.
 
-- **ML Model**: Random Forest classifier (100 trees, max depth 10)
-- **REST API**: Flask-based API for predictions
-- **Thread-safe**: Designed for concurrent requests
+Seven traces are generated across request rates from 0.5/s to 200/s and skews
+from `s = 0.8` to `1.3`, so the model does not tie its decisions to a single
+timescale.
+
+### Features
+
+Every feature is derived from what `AccessStats` already tracks on the Java
+side, so training and serving see identical inputs (`features.py` is the shared
+definition):
+
+| Feature | Meaning |
+| --- | --- |
+| `access_count` | accesses recorded for the key (capped at 100, as in `AccessStats`) |
+| `seconds_since_last_access` | recency |
+| `access_count_hour` | accesses in the last hour |
+| `access_count_day` | accesses in the last day |
+| `avg_interval_seconds` | mean gap between accesses |
+
+### Typical results
+
+```
+Accuracy: 0.81      ROC AUC: 0.807
+
+Feature importance
+  access_count_day             0.30
+  access_count                 0.29
+  access_count_hour            0.18
+  avg_interval_seconds         0.15
+  seconds_since_last_access    0.07
+
+Ranking quality (ROC AUC)
+  LRU  (recency only)   0.60
+  LFU  (frequency only) 0.80
+  RandomForest          0.81
+```
+
+The model learns that on a Zipfian workload **frequency predicts reuse far
+better than recency**, which is precisely why it beats LRU: a key touched once a
+moment ago scores ~0.29 while a key touched 8 times but idle for 30 seconds
+scores ~0.86.
 
 ## Setup
-
-### 1. Create Virtual Environment
 
 ```bash
 cd ml-service
 python3 -m venv venv
-source venv/bin/activate  # On Windows: venv\Scripts\activate
-```
-
-### 2. Install Dependencies
-
-```bash
+source venv/bin/activate
 pip install -r requirements.txt
+python train_model.py     # writes cache_eviction_model.pkl
+python app.py             # serves on port 5001
 ```
 
-### 3. Train the Model
+`app.py` trains the model automatically if the `.pkl` file is missing, and
+`start_demo.sh` does both steps for you.
 
-```bash
-python train_model.py
+## API
+
+### `GET /health`
+
+```json
+{"status": "healthy", "model": "RandomForestClassifier", "trainedAt": "..."}
 ```
 
-This will:
-- Generate 10,000 synthetic access patterns
-- Train a Random Forest classifier
-- Print accuracy metrics and feature importance
-- Save the model to `cache_eviction_model.pkl`
+### `GET /model`
 
-Expected output:
-```
-Cache Eviction Model Training
-============================================================
+Metadata for the loaded model: features, accuracy, ROC AUC, the LRU/LFU
+baselines and feature importances. The UI renders this as the model card.
 
-Generating synthetic training data...
-Generated 10000 samples
-Training RandomForest Classifier...
-Training samples: 8000
-Test samples: 2000
+### `POST /predict`
 
-Model Evaluation
-============================================================
-Accuracy: 0.85+
-
-Feature Importance:
-  hours_since_last_access       : 0.35-0.40
-  access_count_hour            : 0.25-0.30
-  access_count_day             : 0.15-0.20
-  ...
-```
-
-### 4. Start the ML Service
-
-```bash
-python app.py
-```
-
-The service will start on `http://localhost:5000`.
-
-## API Endpoints
-
-### GET /health
-
-Health check endpoint.
-
-**Response:**
 ```json
 {
-  "status": "healthy",
-  "model": "cache_eviction_model.pkl"
-}
-```
-
-### POST /predict
-
-Predict which key should be evicted based on access patterns.
-
-**Request:**
-```json
-{
-  "keys": ["user:123", "session:456", "cache:789"],
-  "accessHistory": {
-    "user:123": [1700000000000, 1700000300000, 1700000600000],
-    "session:456": [],
-    "cache:789": [1699900000000]
-  },
-  "currentTime": 1700001000000
-}
-```
-
-**Response:**
-```json
-{
-  "evictKey": "session:456",
-  "confidence": 0.92,
-  "predictions": [
-    {
-      "key": "session:456",
-      "probability": 0.08,
-      "willBeAccessed": false
-    },
-    {
-      "key": "cache:789",
-      "probability": 0.35,
-      "willBeAccessed": false
-    },
-    {
-      "key": "user:123",
-      "probability": 0.87,
-      "willBeAccessed": true
-    }
+  "currentTime": 1700001000000,
+  "keys": [
+    {"key": "user:123", "access_count": 50, "last_access_ms": 1700000998000,
+     "first_access_ms": 1700000900000, "access_count_hour": 50,
+     "access_count_day": 50, "avg_interval_ms": 2000}
   ]
 }
 ```
 
+Response, sorted with the best eviction candidate first:
+
+```json
+{
+  "evictKey": "session:456",
+  "confidence": 0.71,
+  "model": "RandomForestClassifier",
+  "predictions": [
+    {"key": "session:456", "probability": 0.2877, "willBeAccessed": false,
+     "debug": {"accessCount": 1, "secSinceAccess": 0.5, "accessCountHour": 1,
+               "accessCountDay": 1, "avgIntervalSec": 0.0}}
+  ]
+}
+```
+
+Missing fields are derived where possible: `avg_interval_ms` is reconstructed
+from the first/last access when it is absent, and a key with no recorded access
+is treated as one week idle.
+
 ## Testing
 
-### Test Health Endpoint
-
 ```bash
-curl http://localhost:5000/health
+./test_ml_service.sh
 ```
 
-### Test Prediction Endpoint
+Checks both endpoints and asserts that a just-touched one-hit key is ranked
+below a less recent but frequently used key.
 
-```bash
-curl -X POST http://localhost:5000/predict \
-  -H 'Content-Type: application/json' \
-  -d '{
-    "keys": ["user:123", "session:456", "cache:789"],
-    "accessHistory": {
-      "user:123": [1700000000000, 1700000300000],
-      "session:456": [],
-      "cache:789": [1699900000000]
-    },
-    "currentTime": 1700001000000
-  }'
-```
+## Configuration
 
-### Integration with Java Cache
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `ML_SERVICE_PORT` | `5001` | port the Flask app binds to |
 
-The Java cache can query this service via HTTP:
-
-```java
-// Example integration (pseudo-code)
-String mlServiceUrl = "http://localhost:5000/predict";
-List<String> keys = cache.getAllKeys();
-Map<String, List<Long>> accessHistory = accessTracker.getAccessHistory();
-
-// Build request
-JsonObject request = new JsonObject();
-request.add("keys", keys);
-request.add("accessHistory", accessHistory);
-request.addProperty("currentTime", System.currentTimeMillis());
-
-// Get prediction
-HttpResponse response = httpClient.post(mlServiceUrl, request);
-JsonObject prediction = response.getBody();
-String evictKey = prediction.get("evictKey").getAsString();
-
-// Evict the recommended key
-cache.evict(evictKey);
-```
-
-## Model Details
-
-### Features
-
-1. **key_hash** (0.0-1.0): Hash of the key for key-specific patterns
-2. **hours_since_last_access** (0-168): Hours since the key was last accessed
-3. **access_count_hour** (0-100): Number of accesses in the last hour
-4. **access_count_day** (0-500): Number of accesses in the last 24 hours
-5. **hour_of_day** (0-23): Current hour for temporal patterns
-6. **day_of_week** (0-6): Current day of week for weekly patterns
-
-### Training Data
-
-The model is trained on synthetic data with three access profiles:
-
-- **Hot Keys** (20%): Recently accessed, high frequency, 90% chance of re-access
-- **Warm Keys** (30%): Moderately accessed, 50% chance of re-access
-- **Cold Keys** (50%): Rarely accessed, stale, 10% chance of re-access
-
-### Performance
-
-- Accuracy: ~85-90% on test data
-- Most important features: hours_since_last_access, access_count_hour
-- Precision/Recall balanced for both classes
-
-## Troubleshooting
-
-### Model not found
-
-```
-ERROR: Model file not found at cache_eviction_model.pkl
-Please run train_model.py first to generate the model.
-```
-
-**Solution:** Run `python train_model.py` to generate the model.
-
-### Port already in use
-
-**Solution:** Change the port in `app.py` or kill the process using port 5000:
-```bash
-lsof -ti:5000 | xargs kill -9
-```
-
-### Import errors
-
-**Solution:** Make sure you're in the virtual environment and have installed dependencies:
-```bash
-source venv/bin/activate
-pip install -r requirements.txt
-```
-
-## Production Considerations
-
-For production deployment:
-
-1. **Model Retraining**: Periodically retrain the model with real access patterns
-2. **Caching**: Cache predictions for frequently queried key sets
-3. **Load Balancing**: Run multiple instances behind a load balancer
-4. **Monitoring**: Add metrics for prediction latency and model accuracy
-5. **A/B Testing**: Compare ML-based eviction with LRU/LFU baselines
-6. **Feature Store**: Store computed features to reduce computation time
+The cache nodes point at `http://localhost:5001` unless `-Dml.service.url` or
+`ML_SERVICE_URL` says otherwise.

@@ -770,9 +770,8 @@ public class RaftNode {
                 // Wait a bit for responses (100ms should be enough for heartbeat acks)
                 Thread.sleep(100);
 
-                // Check if we got majority acks
-                // Note: In a real implementation, we'd have a proper callback mechanism
-                // For now, we'll check the replicator's match indices
+                // Approximate the ack count from the replicator's match indices
+                // rather than tracking individual heartbeat responses
                 if (replicator != null) {
                     int recentAcks = 1; // self
                     for (String peerId : peers.keySet()) {

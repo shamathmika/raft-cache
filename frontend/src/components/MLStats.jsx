@@ -1,31 +1,34 @@
-import React, { useState } from 'react'
-import { Brain, Zap, TrendingDown, TrendingUp, Loader } from 'lucide-react'
+import React, { useEffect, useState } from 'react'
+import { Brain, Zap, TrendingDown, Loader } from 'lucide-react'
 import axios from 'axios'
+import { fetchModelInfo, fetchPredictions } from '../utils/mlService'
 
-const MLStats = ({ prediction, setPrediction, nodes }) => {
+const MLStats = ({ nodes }) => {
   const [loading, setLoading] = useState(false)
   const [generatingTraffic, setGeneratingTraffic] = useState(false)
-  const [allPredictions, setAllPredictions] = useState([])
+  const [predictions, setPredictions] = useState([])
   const [trafficGenerated, setTrafficGenerated] = useState(false)
+  const [model, setModel] = useState(null)
 
-  // Generate demo traffic with hot and cold keys
+  useEffect(() => {
+    fetchModelInfo().then(setModel).catch(() => setModel(null))
+  }, [])
+
   const generateDemoTraffic = async () => {
     setGeneratingTraffic(true)
     try {
       const leader = nodes.find(n => n.state === 'LEADER' && n.active) || nodes[0]
       const baseUrl = `http://localhost:${leader.port}`
 
-      // Step 1: Create the COLD key FIRST (so it has older access time)
+      // Create the cold key first so it also has the oldest first-access time
       await axios.post(`${baseUrl}/cache/temp-upload`, {
         value: 'temporary-file-data',
         clientId: 'demo',
         sequenceNumber: Date.now()
       })
 
-      // Small delay to ensure time difference
       await new Promise(r => setTimeout(r, 500))
 
-      // Step 2: Create hot keys
       const hotKeys = [
         { key: 'user-session', value: 'active-user-12345' },
         { key: 'api-token', value: 'tok_secret_abc' },
@@ -40,91 +43,81 @@ const MLStats = ({ prediction, setPrediction, nodes }) => {
         })
       }
 
-      // Step 3: Generate traffic - access hot keys many times
-      // Access hot keys 20 times each to create clear difference
       for (let i = 0; i < 20; i++) {
         for (const { key } of hotKeys) {
           await axios.get(`${baseUrl}/cache/${key}`)
         }
       }
 
-      // temp-upload stays at 1 access (from creation) while hot keys have 20+
-
       setTrafficGenerated(true)
     } catch (e) {
-      console.error("Failed to generate demo traffic", e)
+      console.error('Failed to generate demo traffic', e)
     } finally {
       setGeneratingTraffic(false)
     }
   }
 
-  const getPrediction = async () => {
+  const analyze = async () => {
     setLoading(true)
     try {
-      // 1. Get stats from Leader (since traffic hits leader)
       const leader = nodes.find(n => n.state === 'LEADER' && n.active) || nodes[0]
       const statsRes = await axios.get(`http://localhost:${leader.port}/cache/access-stats`)
       const stats = statsRes.data.stats
 
       if (!stats || stats.length === 0) {
-        setPrediction(null)
-        setAllPredictions([])
-        setLoading(false)
-        console.warn("No access stats available for prediction")
+        setPredictions([])
+        console.warn('No access stats available for prediction')
         return
       }
 
-      // 2. Format for ML Service
-      const keys = stats.map(item => ({
-        key: item.key,
-        access_count: item.totalAccessCount,
-        last_access_ms: item.lastAccessTime,
-        access_count_hour: item.accessCountHour,
-        access_count_day: item.accessCountDay,
-        avg_interval_ms: 0
-      }))
-
-      const payload = {
-          keys: keys,
-          currentTime: Date.now()
-      }
-
-      // 3. Call ML Service
-      const mlRes = await axios.post('http://localhost:5001/predict', payload)
-
-      // Sort by probability (lowest first = best eviction candidates)
-      const predictions = mlRes.data.predictions.sort((a, b) => a.probability - b.probability)
-
-      // Store all predictions for display
-      setAllPredictions(predictions)
-
-      // Set the top eviction candidate
-      const evictionCandidate = predictions[0]
-
-      if (evictionCandidate && evictionCandidate.key && evictionCandidate.key !== "0") {
-          setPrediction(evictionCandidate)
-      } else {
-          setPrediction(null)
-          console.warn("Received invalid prediction:", evictionCandidate)
-      }
-
+      setPredictions(await fetchPredictions(stats))
     } catch (e) {
-      console.error("ML Prediction failed", e)
+      console.error('ML prediction failed', e)
     } finally {
       setLoading(false)
     }
   }
 
-  // Get color based on probability
   const getProbabilityColor = (prob) => {
-    if (prob < 0.3) return 'var(--error)'      // Low probability = eviction candidate (red)
-    if (prob < 0.6) return 'var(--warning)'    // Medium probability (yellow)
-    return 'var(--accent-green)'               // High probability = keep (green)
+    if (prob < 0.4) return 'var(--error)'
+    if (prob < 0.7) return 'var(--warning)'
+    return 'var(--accent-green)'
   }
+
+  const evictionCandidate = predictions[0]
 
   return (
     <div>
-      {/* Generate Demo Traffic Button */}
+      {/* Model card */}
+      <div style={{
+        background: 'rgba(138, 43, 226, 0.08)',
+        borderRadius: '8px',
+        padding: '0.75rem 1rem',
+        marginBottom: '1rem',
+        border: '1px solid rgba(138, 43, 226, 0.3)',
+        fontSize: '0.8rem',
+        color: 'var(--text-secondary)'
+      }}>
+        {model ? (
+          <>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', marginBottom: '0.35rem' }}>
+              <Brain size={14} color="var(--accent-purple)" />
+              <strong style={{ color: 'var(--accent-purple)' }}>
+                {model.model_type} · {model.n_estimators} trees
+              </strong>
+            </div>
+            <div>Trained on a {model.workload}</div>
+            <div style={{ display: 'flex', gap: '1rem', marginTop: '0.35rem', fontFamily: 'monospace' }}>
+              <span>accuracy {(model.accuracy * 100).toFixed(1)}%</span>
+              <span>AUC {model.roc_auc}</span>
+              <span style={{ opacity: 0.7 }}>vs LRU {model.lru_baseline_auc}</span>
+            </div>
+          </>
+        ) : (
+          <span>ML service offline - the cache falls back to LRU eviction.</span>
+        )}
+      </div>
+
       <div style={{ marginBottom: '1rem' }}>
         <button
           className="btn"
@@ -151,11 +144,10 @@ const MLStats = ({ prediction, setPrediction, nodes }) => {
         </p>
       </div>
 
-      {/* Analyze Button */}
       <div style={{ marginBottom: '1rem' }}>
         <button
           className="btn"
-          onClick={getPrediction}
+          onClick={analyze}
           disabled={loading}
           style={{
             width: '100%',
@@ -168,11 +160,9 @@ const MLStats = ({ prediction, setPrediction, nodes }) => {
         </button>
       </div>
 
-      {/* Results */}
-      {allPredictions.length > 0 ? (
+      {predictions.length > 0 ? (
         <div>
-          {/* Top Eviction Candidate - only show if there's a truly cold key */}
-          {prediction && prediction.probability < 0.5 && (
+          {evictionCandidate && (
             <div style={{
               background: 'rgba(255, 77, 77, 0.1)',
               borderRadius: '8px',
@@ -188,39 +178,18 @@ const MLStats = ({ prediction, setPrediction, nodes }) => {
               }}>
                 <span style={{ color: 'var(--text-secondary)', fontSize: '0.85rem' }}>
                   <TrendingDown size={14} style={{ marginRight: '0.25rem', verticalAlign: 'middle' }} />
-                  Recommended Eviction
+                  Evicted first
                 </span>
-                <span style={{
-                  color: 'var(--error)',
-                  fontWeight: 'bold',
-                  fontSize: '0.9rem'
-                }}>
-                  Only {Math.round(prediction.probability * 100)}% likely to be accessed
+                <span style={{ color: 'var(--error)', fontWeight: 'bold', fontSize: '0.9rem' }}>
+                  {Math.round(evictionCandidate.probability * 100)}% likely to be reused
                 </span>
               </div>
               <div style={{ fontWeight: 'bold', color: 'var(--error)', fontSize: '1.3rem' }}>
-                {prediction.key}
+                {evictionCandidate.key}
               </div>
             </div>
           )}
 
-          {/* Show message when all keys are hot */}
-          {prediction && prediction.probability >= 0.5 && (
-            <div style={{
-              background: 'rgba(0, 255, 157, 0.1)',
-              borderRadius: '8px',
-              padding: '1rem',
-              border: '1px solid var(--accent-green)',
-              marginBottom: '1rem',
-              textAlign: 'center'
-            }}>
-              <span style={{ color: 'var(--accent-green)', fontWeight: 'bold' }}>
-                All keys are actively used - no eviction recommended
-              </span>
-            </div>
-          )}
-
-          {/* All Keys with Probability Bars */}
           <div style={{
             background: 'rgba(255, 255, 255, 0.03)',
             borderRadius: '8px',
@@ -236,19 +205,16 @@ const MLStats = ({ prediction, setPrediction, nodes }) => {
               gap: '0.5rem'
             }}>
               <Brain size={14} />
-              All Keys - Access Probability
+              All Keys - Probability of Being Reused
             </div>
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
-              {allPredictions.map((pred, idx) => {
+              {predictions.map((pred, idx) => {
                 const probPercent = Math.round(pred.probability * 100)
                 const color = getProbabilityColor(pred.probability)
-
-                // Determine badge based on probability thresholds (mutually exclusive)
-                const isCold = pred.probability < 0.3
-                const isWarm = pred.probability >= 0.3 && pred.probability < 0.7
-                const isHot = pred.probability >= 0.7
-                const isLowest = idx === 0
+                const badge = idx === 0 ? 'EVICT FIRST'
+                  : pred.probability >= 0.7 ? 'HOT'
+                  : pred.probability >= 0.4 ? 'WARM' : 'COLD'
 
                 return (
                   <div key={pred.key}>
@@ -259,53 +225,27 @@ const MLStats = ({ prediction, setPrediction, nodes }) => {
                       marginBottom: '0.25rem'
                     }}>
                       <span style={{
-                        fontWeight: isCold || isLowest ? 'bold' : 'normal',
-                        color: isCold ? 'var(--error)' : 'var(--text-primary)',
+                        fontWeight: idx === 0 ? 'bold' : 'normal',
+                        color: idx === 0 ? 'var(--error)' : 'var(--text-primary)',
                         fontSize: '0.9rem',
                         display: 'flex',
                         alignItems: 'center',
                         gap: '0.5rem'
                       }}>
                         {pred.key}
-                        {isCold && (
-                          <span style={{
-                            fontSize: '0.65rem',
-                            background: 'var(--error)',
-                            color: '#000',
-                            padding: '0.1rem 0.4rem',
-                            borderRadius: '4px',
-                            fontWeight: 'bold'
-                          }}>
-                            COLD
-                          </span>
-                        )}
-                        {isWarm && (
-                          <span style={{
-                            fontSize: '0.65rem',
-                            background: 'var(--warning)',
-                            color: '#000',
-                            padding: '0.1rem 0.4rem',
-                            borderRadius: '4px',
-                            fontWeight: 'bold'
-                          }}>
-                            WARM
-                          </span>
-                        )}
-                        {isHot && (
-                          <span style={{
-                            fontSize: '0.65rem',
-                            background: 'var(--accent-green)',
-                            color: '#000',
-                            padding: '0.1rem 0.4rem',
-                            borderRadius: '4px',
-                            fontWeight: 'bold'
-                          }}>
-                            HOT
-                          </span>
-                        )}
+                        <span style={{
+                          fontSize: '0.65rem',
+                          background: idx === 0 ? 'var(--error)' : color,
+                          color: '#000',
+                          padding: '0.1rem 0.4rem',
+                          borderRadius: '4px',
+                          fontWeight: 'bold'
+                        }}>
+                          {badge}
+                        </span>
                       </span>
                       <span style={{
-                        color: color,
+                        color,
                         fontWeight: 'bold',
                         fontSize: '0.85rem',
                         fontFamily: 'monospace'
@@ -314,7 +254,6 @@ const MLStats = ({ prediction, setPrediction, nodes }) => {
                       </span>
                     </div>
 
-                    {/* Probability Bar */}
                     <div style={{
                       height: '8px',
                       background: 'var(--border-color)',
@@ -330,7 +269,6 @@ const MLStats = ({ prediction, setPrediction, nodes }) => {
                       }} />
                     </div>
 
-                    {/* Debug info */}
                     {pred.debug && (
                       <div style={{
                         fontSize: '0.7rem',
@@ -340,8 +278,8 @@ const MLStats = ({ prediction, setPrediction, nodes }) => {
                         gap: '0.75rem'
                       }}>
                         <span>Accesses: {pred.debug.accessCount}</span>
-                        <span>Recency: {pred.debug.recency.toFixed(0)}</span>
-                        <span>Frequency: {pred.debug.frequency.toFixed(0)}</span>
+                        <span>Idle: {pred.debug.secSinceAccess}s</span>
+                        <span>Avg gap: {pred.debug.avgIntervalSec}s</span>
                       </div>
                     )}
                   </div>
@@ -350,7 +288,6 @@ const MLStats = ({ prediction, setPrediction, nodes }) => {
             </div>
           </div>
 
-          {/* Legend */}
           <div style={{
             marginTop: '0.75rem',
             fontSize: '0.75rem',
@@ -372,7 +309,7 @@ const MLStats = ({ prediction, setPrediction, nodes }) => {
               : 'Generate demo traffic first, then analyze.'}
           </p>
           <span style={{ fontSize: '0.8rem', opacity: 0.7 }}>
-            The ML model identifies "cold" data based on access patterns.
+            The model ranks keys by how likely they are to be requested again.
           </span>
         </div>
       )}

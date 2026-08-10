@@ -11,6 +11,7 @@ import io.javalin.http.HttpStatus;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
@@ -24,9 +25,12 @@ import java.util.concurrent.TimeoutException;
  * POST /cache/{key}
  * GET /cache/{key}
  * DELETE /cache/{key}
+ * GET /cache/all
+ * GET /cache/access-stats
+ * GET /cache/eviction-candidates
  * GET /status
  * GET /health
- * GET /metrics (placeholder)
+ * GET /stats
  */
 public class CacheRESTServer {
 
@@ -60,7 +64,6 @@ public class CacheRESTServer {
             ClientRequest req = gson.fromJson(ctx.body(), ClientRequest.class);
 
             if (raftNode.getState() != RaftState.LEADER) {
-                // Try forwarding to known leader
                 if (leaderProxy.isLeaderKnown()) {
                     logger.info("Forwarding PUT to leader {}", leaderProxy.getLeaderHttpAddress());
                     ClientResponse forwarded = leaderProxy.forwardPutToLeader(
@@ -92,7 +95,7 @@ public class CacheRESTServer {
         });
 
         // GET /cache/all - Get all cache contents
-        // IMPORTANT: This must come BEFORE /cache/{key} to avoid path matching issues
+        // Registered before /cache/{key} so the literal path wins
         app.get("/cache/all", ctx -> {
             try {
                 ctx.json(Map.of(
@@ -106,8 +109,8 @@ public class CacheRESTServer {
             }
         });
 
-        // GET /cache/access-stats - Get access statistics for ML-based eviction
-        // IMPORTANT: This must come BEFORE /cache/{key} to avoid path matching issues
+        // GET /cache/access-stats - Access statistics that feed the model
+        // Registered before /cache/{key} so the literal path wins
         app.get("/cache/access-stats", ctx -> {
             try {
                 ctx.json(Map.of(
@@ -121,13 +124,34 @@ public class CacheRESTServer {
             }
         });
 
+        // GET /cache/eviction-candidates - Rank resident keys with the ML model
+        // Registered before /cache/{key} so the literal path wins
+        app.get("/cache/eviction-candidates", ctx -> {
+            try {
+                List<Map<String, Object>> candidates = kvStore.previewEvictionCandidates().stream()
+                        .map(prediction -> Map.<String, Object>of(
+                                "key", prediction.getKey(),
+                                "probability", prediction.getProbability(),
+                                "willBeAccessed", prediction.willBeAccessed()))
+                        .toList();
+
+                ctx.json(Map.of(
+                        "nodeId", raftNode.getNodeId(),
+                        "policy", kvStore.getEvictionPolicyName(),
+                        "candidates", candidates));
+            } catch (Exception e) {
+                logger.error("Failed to get eviction candidates", e);
+                ctx.status(HttpStatus.INTERNAL_SERVER_ERROR)
+                        .json(Map.of("error", e.getMessage()));
+            }
+        });
+
         // GET /cache/{key}?consistency=[strong|lease|eventual] - Read with configurable
         // consistency
         app.get("/cache/{key}", ctx -> {
             String key = ctx.pathParam("key");
             String consistencyParam = ctx.queryParam("consistency");
 
-            // Parse consistency level (default to STRONG for backwards compatibility)
             ReadConsistency consistency = ReadConsistency.STRONG;
             if (consistencyParam != null) {
                 try {
@@ -144,7 +168,6 @@ public class CacheRESTServer {
             try {
                 long startTime = System.nanoTime();
 
-                // Use the new multi-level get method
                 CompletableFuture<String> future = kvStore.get(key, consistency);
                 String value = future.get(REQUEST_TIMEOUT_MS, TimeUnit.MILLISECONDS);
 
@@ -267,7 +290,6 @@ public class CacheRESTServer {
                             "matchIndex", replicator.getAllMatchIndex(),
                             "followers", replicator.getPeerIds()));
                 } else {
-                    // Not a leader - return basic info
                     ctx.json(Map.of(
                             "isLeader", false,
                             "nodeId", raftNode.getNodeId(),
@@ -283,12 +305,11 @@ public class CacheRESTServer {
             }
         });
 
-        // POST /admin/shutdown - Gracefully shutdown this node (for demo purposes)
+        // POST /admin/shutdown - Gracefully shutdown this node
         app.post("/admin/shutdown", ctx -> {
             logger.warn("Received shutdown request - node will terminate in 500ms");
             ctx.json(Map.of("status", "shutting_down", "nodeId", raftNode.getNodeId()));
 
-            // Shutdown in a separate thread to allow response to be sent
             new Thread(() -> {
                 try {
                     Thread.sleep(500);

@@ -28,8 +28,7 @@ public class CacheStore {
         CacheEntry entry = new CacheEntry(key, value, System.currentTimeMillis());
         store.put(key, entry);
         logger.debug("PUT: key={}, value={}", key, value);
-        
-        // TODO: Check if eviction is needed
+
         if (store.size() > maxSize) {
             evict();
         }
@@ -58,11 +57,12 @@ public class CacheStore {
     }
     
     /**
-     * Evict entries when cache is full
-     * TODO: Integrate with ML service for intelligent eviction
+     * Evict the least recently used entry when the cache is full.
+     *
+     * This is the standalone in-memory cache; the Raft state machine
+     * (KeyValueStore) is the one that evicts through the ML policy.
      */
     private void evict() {
-        // Simple LRU eviction for now
         String oldestKey = null;
         long oldestTime = Long.MAX_VALUE;
         

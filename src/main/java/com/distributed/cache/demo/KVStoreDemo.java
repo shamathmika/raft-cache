@@ -12,16 +12,10 @@ import java.util.Scanner;
 import java.util.concurrent.CompletableFuture;
 
 /**
- * Demo application for the Raft-based Key-Value Store.
+ * Command line client for the Raft-based key-value store.
  *
- * Usage:
- *   1. Start 3 terminals
- *   2. In each terminal, run: java -cp target/raft-cache-1.0-SNAPSHOT.jar com.distributed.cache.demo.KVStoreDemo <node-id> <port>
- *      Terminal 1: java ... KVStoreDemo node1 7001
- *      Terminal 2: java ... KVStoreDemo node2 7002
- *      Terminal 3: java ... KVStoreDemo node3 7003
- *   3. Wait for leader election
- *   4. Use commands on the leader: PUT key value, GET key, DELETE key, STATUS, QUIT
+ * Joins the cluster as the given node and reads PUT, GET, DELETE, STATUS and
+ * QUIT commands from stdin. Writes are only accepted on the leader.
  */
 public class KVStoreDemo {
     private static final Logger logger = LoggerFactory.getLogger(KVStoreDemo.class);

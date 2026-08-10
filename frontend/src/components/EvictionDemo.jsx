@@ -1,6 +1,7 @@
 import React, { useState } from 'react'
 import { Brain, Clock, Scale, Database, Zap, CheckCircle, XCircle, RotateCcw, Loader } from 'lucide-react'
 import axios from 'axios'
+import { fetchPredictions } from '../utils/mlService'
 
 const EvictionDemo = ({ nodes }) => {
   const [loading, setLoading] = useState(false)
@@ -16,7 +17,6 @@ const EvictionDemo = ({ nodes }) => {
     setEventLog(prev => [...prev.slice(-9), { message, type, time: new Date().toLocaleTimeString() }])
   }
 
-  // Fetch comparison data after any action
   const fetchComparison = async () => {
     if (!baseUrl) return
 
@@ -24,9 +24,8 @@ const EvictionDemo = ({ nodes }) => {
       const statsRes = await axios.get(`${baseUrl}/cache/access-stats`)
       const stats = statsRes.data.stats
 
-      // Filter to only our demo keys
-      const demoKeys = ['key1', 'key2', 'key3']
-      const demoStats = stats.filter(s => demoKeys.includes(s.key))
+      const trackedKeys = ['key1', 'key2', 'key3']
+      const demoStats = stats.filter(s => trackedKeys.includes(s.key))
 
       if (demoStats.length === 0) {
         setComparison(null)
@@ -40,25 +39,11 @@ const EvictionDemo = ({ nodes }) => {
       })
       setAccessCounts(counts)
 
-      // LRU: Would evict the key with oldest lastAccessTime
+      // LRU would evict the oldest lastAccessTime
       const sortedByLRU = [...demoStats].sort((a, b) => a.lastAccessTime - b.lastAccessTime)
       const lruEviction = sortedByLRU[0]
 
-      // ML Prediction
-      const mlPayload = {
-        keys: demoStats.map(item => ({
-          key: item.key,
-          access_count: item.totalAccessCount,
-          last_access_ms: item.lastAccessTime,
-          access_count_hour: item.accessCountHour,
-          access_count_day: item.accessCountDay,
-          avg_interval_ms: 0
-        })),
-        currentTime: Date.now()
-      }
-
-      const mlRes = await axios.post('http://localhost:5001/predict', mlPayload)
-      const predictions = mlRes.data.predictions.sort((a, b) => a.probability - b.probability)
+      const predictions = await fetchPredictions(demoStats)
       const mlEviction = predictions[0]
 
       setComparison({
@@ -81,7 +66,6 @@ const EvictionDemo = ({ nodes }) => {
     }
   }
 
-  // Button 1: Insert 3 keys
   const insertKeys = async () => {
     if (!baseUrl) return
     setLoading(true)
@@ -113,7 +97,6 @@ const EvictionDemo = ({ nodes }) => {
     }
   }
 
-  // Button 2: Simulate accesses (50x key1, 20x key2, 1x key3 most recent)
   const simulateAccesses = async () => {
     if (!baseUrl) return
     setLoading(true)
@@ -131,7 +114,6 @@ const EvictionDemo = ({ nodes }) => {
       }
       addLog('key2: 20 accesses complete', 'success')
 
-      // Small delay to ensure timestamp difference
       await new Promise(r => setTimeout(r, 500))
 
       addLog('Accessing key3 1 time (most recent)...', 'info')

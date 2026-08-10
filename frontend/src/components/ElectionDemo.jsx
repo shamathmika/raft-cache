@@ -6,7 +6,7 @@ const ELECTION_TIMEOUT_MIN = 150
 const ELECTION_TIMEOUT_MAX = 300
 
 const ElectionDemo = ({ nodes }) => {
-  // Demo states: idle, stopping_cluster, starting_fresh, timeout_countdown, candidate_phase, voting_phase, leader_elected, running
+  // idle | stopping_cluster | starting_fresh | timeout_countdown | candidate_phase | voting_phase | leader_elected | running
   const [demoMode, setDemoMode] = useState('running') // 'guided' or 'running'
   const [demoStep, setDemoStep] = useState('idle')
   const [stepMessage, setStepMessage] = useState('')
@@ -48,7 +48,7 @@ const ElectionDemo = ({ nodes }) => {
     return timeouts
   }
 
-  // Start the guided demo - SIMULATION ONLY (doesn't touch actual cluster)
+  // Animated walkthrough only; the running cluster is left untouched
   const startGuidedDemo = async () => {
     setDemoMode('guided')
     setEventLog([])
@@ -175,7 +175,6 @@ const ElectionDemo = ({ nodes }) => {
 
   // Real-time cluster monitoring - track state changes, elections, etc.
   useEffect(() => {
-    // Skip if in guided demo mode
     if (demoMode === 'guided') return
 
     const currentStates = {}

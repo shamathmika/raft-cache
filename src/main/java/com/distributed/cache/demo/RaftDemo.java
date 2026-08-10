@@ -7,12 +7,8 @@ import java.util.Map;
 import java.util.Scanner;
 
 /**
- * Interactive demo to see Raft consensus in action!
- *
- * This demo creates a 3-node Raft cluster and lets you observe:
- * - Leader election
- * - Heartbeat mechanism
- * - Failure detection and recovery
+ * Runs a 3-node Raft cluster in a single process and prints leader election,
+ * heartbeats and failure recovery as they happen.
  */
 public class RaftDemo {
 

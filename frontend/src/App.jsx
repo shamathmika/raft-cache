@@ -9,6 +9,7 @@ import LatencyComparison from './components/LatencyComparison'
 import ElectionDemo from './components/ElectionDemo'
 import ReplicationDemo from './components/ReplicationDemo'
 import EvictionDemo from './components/EvictionDemo'
+import MLStats from './components/MLStats'
 import axios from 'axios'
 
 function App() {
@@ -89,6 +90,13 @@ function App() {
         return (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
             <EvictionDemo nodes={nodes} />
+            <div className="card">
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', marginBottom: '1.5rem', borderBottom: '1px solid var(--border-color)', paddingBottom: '1rem' }}>
+                <Brain size={20} color="var(--accent-purple)" />
+                <h2 style={{ margin: 0, fontSize: '1.25rem' }}>Model & Live Predictions</h2>
+              </div>
+              <MLStats nodes={nodes} />
+            </div>
           </div>
         )
 

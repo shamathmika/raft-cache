@@ -300,13 +300,8 @@ public class ClusterConfig {
     /**
      * Calculate the majority (quorum) size for this cluster.
      *
-     * Raft requires majority agreement for leader election and log commits.
-     * Majority = floor(N/2) + 1
-     *
-     * Examples:
-     * - 3 nodes → majority = 2
-     * - 5 nodes → majority = 3
-     * - 7 nodes → majority = 4
+     * Raft requires majority agreement for leader election and log commits:
+     * floor(N/2) + 1.
      *
      * @return Number of nodes required for quorum
      */

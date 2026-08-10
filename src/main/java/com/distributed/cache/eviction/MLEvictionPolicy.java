@@ -9,10 +9,10 @@ import java.util.*;
 import java.util.stream.Collectors;
 
 /**
- * ML-based eviction policy that uses machine learning predictions
- * to decide which keys are least likely to be accessed again.
+ * Evicts the keys the model considers least likely to be requested again.
  *
- * Falls back to LRU if ML service is unavailable.
+ * Scores come from the RandomForest served by the ML service; if that service
+ * is unreachable the policy degrades to LRU so the cache keeps working.
  */
 public class MLEvictionPolicy implements EvictionPolicy {
     private static final Logger logger = LoggerFactory.getLogger(MLEvictionPolicy.class);
@@ -37,47 +37,27 @@ public class MLEvictionPolicy implements EvictionPolicy {
             return Collections.emptyList();
         }
 
-        // Check if ML service is available
         if (!mlClient.isAvailable()) {
             logger.warn("ML service unavailable, falling back to LRU eviction");
             return lruFallback.selectKeysToEvict(currentData, count);
         }
 
         try {
-            // Get access statistics for all keys
-            Map<String, AccessStats> accessStatsMap = new HashMap<>();
-            for (String key : currentData.keySet()) {
-                AccessStats stats = accessTracker.getStats(key);
-                if (stats != null) {
-                    accessStatsMap.put(key, stats);
-                } else {
-                    // Create default stats for keys without history
-                    accessStatsMap.put(key, new AccessStats(key));
-                }
-            }
-
-            // Get ML predictions
-            List<MLPrediction> predictions = mlClient.getPredictions(accessStatsMap);
+            List<MLPrediction> predictions = predict(currentData.keySet());
 
             if (predictions.isEmpty()) {
                 logger.warn("No ML predictions received, falling back to LRU");
                 return lruFallback.selectKeysToEvict(currentData, count);
             }
 
-            // Sort predictions by probability (lowest first = least likely to be accessed)
             predictions.sort(Comparator.comparingDouble(MLPrediction::getProbability));
+            List<MLPrediction> victims = predictions.subList(0, Math.min(count, predictions.size()));
 
-            // Select keys with lowest probability of being accessed
-            List<String> keysToEvict = predictions.stream()
-                    .limit(count)
-                    .map(MLPrediction::getKey)
-                    .collect(Collectors.toList());
+            logger.info("ML eviction selected {} keys, highest victim probability {}",
+                    victims.size(),
+                    String.format("%.3f", victims.get(victims.size() - 1).getProbability()));
 
-            logger.info("ML-based eviction selected {} keys (avg probability: {:.2f})",
-                    keysToEvict.size(),
-                    predictions.stream().limit(count).mapToDouble(MLPrediction::getProbability).average().orElse(0.0));
-
-            return keysToEvict;
+            return victims.stream().map(MLPrediction::getKey).collect(Collectors.toList());
 
         } catch (Exception e) {
             logger.error("ML eviction failed, falling back to LRU", e);
@@ -85,10 +65,26 @@ public class MLEvictionPolicy implements EvictionPolicy {
         }
     }
 
+    /**
+     * Score the given keys without evicting anything.
+     */
+    public List<MLPrediction> predict(Collection<String> keys) {
+        Map<String, AccessStats> statsByKey = new HashMap<>();
+        for (String key : keys) {
+            AccessStats stats = accessTracker.getStats(key);
+            statsByKey.put(key, stats != null ? stats : new AccessStats(key));
+        }
+        return mlClient.getPredictions(statsByKey);
+    }
+
     @Override
     public void recordAccess(String key) {
-        // Access tracking is handled by AccessTracker, but we also update LRU fallback
         lruFallback.recordAccess(key);
+    }
+
+    @Override
+    public void onEvicted(String key) {
+        lruFallback.onEvicted(key);
     }
 
     @Override
@@ -96,10 +92,11 @@ public class MLEvictionPolicy implements EvictionPolicy {
         return mlClient.isAvailable() ? "ML-BASED" : "ML-BASED (LRU-FALLBACK)";
     }
 
-    /**
-     * Check if ML service is available
-     */
     public boolean isMLAvailable() {
         return mlClient.isAvailable();
+    }
+
+    public Map<String, Object> getModelInfo() {
+        return mlClient.getModelInfo();
     }
 }

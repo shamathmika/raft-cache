@@ -63,19 +63,6 @@ class RaftNodeElectionTest {
             node3.shutdown();
     }
 
-    // TODO: FIX THIS TEST
-    // @Test
-    // @Order(1)
-    // void testNodesStartAsFollowers() {
-    // assertTrue(node1.getState() == RaftState.FOLLOWER || node1.getState() ==
-    // RaftState.LEADER);
-    // assertTrue(node2.getState() == RaftState.FOLLOWER || node2.getState() ==
-    // RaftState.LEADER);
-    // assertTrue(node3.getState() == RaftState.FOLLOWER || node3.getState() ==
-    // RaftState.LEADER);
-    // assertEquals(0, node1.getCurrentTerm());
-    // }
-
     @Test
     @Order(2)
     @DisplayName("Test 2: Election timeout triggers election")

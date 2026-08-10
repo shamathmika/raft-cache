@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react'
 import { Zap, Clock, BarChart3, Activity, TrendingUp, Server, CheckCircle, Info, Play, Brain } from 'lucide-react'
 import axios from 'axios'
+import { fetchPredictions } from '../utils/mlService'
 
 const LatencyComparison = ({ nodes, testKey }) => {
   const [results, setResults] = useState(null)
@@ -12,7 +13,7 @@ const LatencyComparison = ({ nodes, testKey }) => {
   const [customKey, setCustomKey] = useState('')
   const [mlPrediction, setMlPrediction] = useState(null)
   const [mlLoading, setMlLoading] = useState(false)
-  const mlCapacity = 2 // Hardcoded for demo
+  const mlCapacity = 2
 
   const leader = nodes.find(n => n.state === 'LEADER' && n.active)
 
@@ -171,79 +172,57 @@ const LatencyComparison = ({ nodes, testKey }) => {
         return
       }
 
-      // SIMPLIFIED DEMO: Use only top 5 most-accessed keys for clear demonstration
-      // This ensures consistent, explainable results
-      
       if (stats.length < 5) {
         setMlPrediction({ error: 'Need at least 5 keys in cache. Please insert more keys or use "Generate Traffic".' })
         return
       }
 
-      // Use only the top 5 most-accessed keys for the demo
       const sortedStats = [...stats].sort((a, b) => b.totalAccessCount - a.totalAccessCount)
-      const demoStats = sortedStats.slice(0, 5)
-      
-      // Recommend capacity = 3 (will evict 2 keys, keep 3)
+      const topStats = sortedStats.slice(0, 5)
+
       const recommendedCapacity = 3
-      const actualCapacity = Math.min(mlCapacity, demoStats.length - 1)
+      const actualCapacity = Math.min(mlCapacity, topStats.length - 1)
       
       if (actualCapacity < 2) {
         setMlPrediction({ error: `Capacity too small. Recommended: ${recommendedCapacity}` })
         return
       }
 
-      // Get ML predictions for these 5 keys
-      const mlPayload = {
-        keys: demoStats.map(item => ({
-          key: item.key,
-          access_count: item.totalAccessCount,
-          last_access_ms: item.lastAccessTime,
-          access_count_hour: item.accessCountHour,
-          access_count_day: item.accessCountDay,
-          avg_interval_ms: 0
-        })),
-        currentTime: Date.now()
-      }
+      const predictions = await fetchPredictions(topStats)
 
-      const mlRes = await axios.post('http://localhost:5001/predict', mlPayload)
-      const predictions = mlRes.data.predictions
-      
+
       // Create a map of key -> ML probability
       const mlProbMap = {}
       predictions.forEach(p => {
         mlProbMap[p.key] = p.probability
       })
 
-      // Create CONTROLLED workload with clear pattern
+      // Replay a three phase workload: hot keys, a burst of cold keys, then
+      // hot keys again. Recency alone cannot tell the two groups apart.
       const workloadSize = 200
       const workload = []
-      
-      // Identify the 3 hottest and 2 coldest from our 5 keys
-      const hot3 = demoStats.slice(0, 3)
-      const cold2 = demoStats.slice(3, 5)
-      
-      // PHASE 1: Hot keys dominate (80 accesses)
+
+      const hot3 = topStats.slice(0, 3)
+      const cold2 = topStats.slice(3, 5)
+
+      // Phase 1: hot keys only (80 accesses)
       for (let i = 0; i < 80; i++) {
         const key = hot3[i % hot3.length]?.key
         if (key) workload.push(key)
       }
       
-      // PHASE 2: THE LRU TRAP - access cold keys (20 accesses)
-      // LRU will keep them because they're "recent"
+      // Phase 2: cold keys become the most recently used (20 accesses)
       for (let i = 0; i < 20; i++) {
         const key = cold2[i % cold2.length]?.key
         if (key) workload.push(key)
       }
       
-      // PHASE 3: Return to hot keys (100 accesses)
-      // LRU suffers - may have evicted hot keys for cold ones
-      // ML wins - kept hot keys, evicted cold ones
+      // Phase 3: back to the hot keys (100 accesses)
       for (let i = 0; i < 100; i++) {
         const key = hot3[i % hot3.length]?.key
         if (key) workload.push(key)
       }
 
-      // Simulate LRU eviction
       const lruCache = []
       const lruAccessTimes = {}
       let lruHits = 0
@@ -251,14 +230,11 @@ const LatencyComparison = ({ nodes, testKey }) => {
 
       workload.forEach((key, time) => {
         if (lruCache.includes(key)) {
-          // Hit
           lruHits++
           lruAccessTimes[key] = time
         } else {
-          // Miss
           lruMisses++
           if (lruCache.length >= mlCapacity) {
-            // Evict LRU (oldest access time)
             let lruKey = lruCache[0]
             let oldestTime = lruAccessTimes[lruKey]
             lruCache.forEach(k => {
@@ -276,20 +252,16 @@ const LatencyComparison = ({ nodes, testKey }) => {
         }
       })
 
-      // Simulate ML eviction
       const mlCache = []
       let mlHits = 0
       let mlMisses = 0
 
       workload.forEach((key) => {
         if (mlCache.includes(key)) {
-          // Hit
           mlHits++
         } else {
-          // Miss
           mlMisses++
           if (mlCache.length >= mlCapacity) {
-            // Evict key with lowest ML probability
             let evictKey = mlCache[0]
             let lowestProb = mlProbMap[evictKey] || 0
             mlCache.forEach(k => {

@@ -1,6 +1,6 @@
 # Distributed Raft Cache
 
-A production-ready distributed cache implementation using the Raft consensus algorithm with ML-based eviction, read lease optimization, and comprehensive testing.
+A distributed cache built on the Raft consensus algorithm, with machine-learned cache eviction, read lease optimization and an interactive web UI.
 
 ## Project Overview
 
@@ -30,9 +30,10 @@ This project implements a distributed key-value cache with:
 - **Eventual Consistency**: Fastest reads for non-critical data
 
 ✅ **Cache Eviction**
-- **ML-Based**: RandomForest predictions on access patterns
+- **ML-Based**: RandomForest trained on a Zipfian synthetic workload scores every resident key
 - **LRU Fallback**: Graceful degradation when ML unavailable
 - **Access Tracking**: Detailed statistics for prediction
+- **Configurable capacity**: `-Dcache.max.size=N` or `CACHE_MAX_SIZE=N` sets when eviction kicks in
 
 ✅ **Persistence & Recovery**
 - **Snapshots**: Automatic snapshot creation every 1000 entries
@@ -40,9 +41,9 @@ This project implements a distributed key-value cache with:
 - **Crash Recovery**: Followers catch up after downtime
 
 ✅ **Testing**
-- Follower recovery test (100% pass rate)
-- Concurrent writes test (100% pass rate)
-- Comprehensive test suite with proper timing
+- JUnit suite covering cache store, cluster config, networking, persistence,
+  term management and log replication
+- Smoke test for the ML service and its ranking behaviour
 
 ## Architecture
 
@@ -75,8 +76,7 @@ This project implements a distributed key-value cache with:
 - Java 17 or later
 - Maven 3.6+
 - Python 3.8+ (for ML service and node manager)
-- Node.js 18+ (for demo UI)
-- jq (for test scripts)
+- Node.js 18+ (for the web UI)
 
 ### Build the Project
 
@@ -88,20 +88,25 @@ cd raft-cache
 # Build with Maven
 mvn clean package
 
-# Start the ML service (optional - cache works with LRU if ML unavailable)
+# Start the ML service (optional - cache falls back to LRU if it is unavailable)
 cd ml-service
+python3 -m venv venv && source venv/bin/activate
 pip install -r requirements.txt
+python train_model.py    # trains the RandomForest on the Zipfian workload
 python app.py &
 cd ..
 ```
 
-### Start the Cluster with Demo UI
+`./start_demo.sh` runs all of the above - build, train, ML service, cluster and UI - in one step.
+Set a small capacity to exercise eviction: `CACHE_MAX_SIZE=12 ./start_demo.sh`.
+
+### Start the Cluster and UI
 
 ```bash
 # Start the node manager (manages cluster lifecycle)
 python node-manager.py &
 
-# Start the frontend demo UI
+# Start the web UI
 cd frontend
 npm install
 npm run dev &
@@ -123,15 +128,15 @@ cd ..
 ### Run Tests
 
 ```bash
-# Test follower recovery
-./test_follower_recovery.sh
+# Java test suite
+mvn test
 
-# Test concurrent writes
-./test_concurrent_writes.sh
-
-# Test read lease optimization
-./scripts/test_read_lease.sh
+# ML service endpoints and ranking behaviour (service must be running)
+./ml-service/test_ml_service.sh
 ```
+
+The Raft election tests bind ports 8001-8003; stop anything else listening
+there first.
 
 ## API Usage
 
@@ -170,34 +175,76 @@ curl http://localhost:8081/status
 ### Get Cache Statistics
 ```bash
 curl http://localhost:8081/stats
-# Returns cache size, eviction count, ML availability, etc.
+# Cache size, eviction count, active policy, recent evictions and model metadata
 ```
 
-## Demo UI
+### Inspect ML Eviction Candidates
+```bash
+curl http://localhost:8081/cache/eviction-candidates
+# Every resident key scored by the RandomForest, lowest reuse probability first
 
-The project includes a React-based demo UI for visualizing the Raft cluster:
+curl http://localhost:8081/cache/access-stats
+# Raw per-key access statistics the model is fed
+```
+
+## ML-Based Eviction
+
+When a node reaches capacity it asks the model which keys to drop instead of
+guessing from recency alone.
+
+```
+PUT (committed)  →  KeyValueStore.checkAndEvict()
+                        │
+                        ├─ AccessTracker: per-key access history
+                        ▼
+                    MLEvictionPolicy  ──HTTP──▶  ML service  ──▶  RandomForest
+                        │                                            │
+                        │      probability of reuse per key  ◀───────┘
+                        ▼
+                    evict the lowest scoring keys
+                        │
+                        └─ ML service down? fall back to LRU
+```
+
+The model is a RandomForest (200 trees) trained on a **Zipfian synthetic
+workload**: key popularity follows `p(rank) ∝ 1/rank^s`, the ranking churns over
+time, and ~8% of requests are one-hit wonders. A key is labelled "reused" when
+it is requested again before the cache would have evicted it.
+
+On held-out traces the model reaches ROC AUC 0.81, against 0.60 for recency
+alone (what LRU uses) and 0.80 for frequency alone. It learns that on skewed
+traffic **frequency predicts reuse better than recency**, which is why it keeps
+a hot key that has been idle a few seconds and evicts the one-hit key that was
+just touched - the case where LRU throws away the wrong entry.
+
+See [ml-service/README.md](ml-service/README.md) for the feature list, the
+training pipeline and the API.
+
+## Web UI
+
+A React interface for driving and observing the cluster:
 
 - **Cluster Status**: Real-time view of all nodes (Leader/Follower status, Term, Log size)
 - **Raft Election**: Visualize leader election by killing/starting nodes
 - **Log Replication**: Watch log entries replicate across the cluster
 - **Cache Operations**: Write, read, and delete cache entries
 - **Performance**: Compare read latency across consistency levels (Strong vs Lease vs Eventual)
-- **ML Eviction**: Demo ML-based cache eviction vs traditional LRU
+- **ML Eviction**: ML-based cache eviction ranked against traditional LRU
 
 ## Project Structure
 
 ```
 raft-cache/
-├── frontend/                              # React demo UI
+├── frontend/                              # React web UI
 │   ├── src/
 │   │   ├── App.jsx                        # Main application
 │   │   └── components/
 │   │       ├── ClusterStatus.jsx          # Node status cards
 │   │       ├── ElectionDemo.jsx           # Election visualization
-│   │       ├── ReplicationDemo.jsx        # Log replication demo
+│   │       ├── ReplicationDemo.jsx        # Log replication visualization
 │   │       ├── CacheView.jsx              # Cache operations
 │   │       ├── LatencyComparison.jsx      # Performance comparison
-│   │       └── EvictionDemo.jsx           # ML eviction demo
+│   │       └── EvictionDemo.jsx           # LRU vs ML eviction comparison
 │   └── package.json
 ├── node-manager.py                        # Python cluster manager (Flask API)
 ├── src/main/java/com/distributed/cache/
@@ -233,19 +280,19 @@ raft-cache/
 │   └── storage/
 │       └── LogPersistence.java            # Disk persistence
 ├── ml-service/
-│   ├── app.py                             # Flask ML service
-│   ├── requirements.txt                   # Python dependencies
-│   └── train_model.py                     # Model training (optional)
+│   ├── app.py                             # Flask service serving the RandomForest
+│   ├── train_model.py                     # Trains the model on the Zipfian workload
+│   ├── workload.py                        # Zipfian trace generator + labelling
+│   ├── features.py                        # Feature definitions shared by both
+│   └── requirements.txt                   # Python dependencies
 ├── config/
 │   ├── node1.yaml                         # Node 1 configuration
 │   ├── node2.yaml                         # Node 2 configuration
 │   └── node3.yaml                         # Node 3 configuration
 ├── scripts/
 │   ├── start-cluster.sh                   # Start cluster helper
-│   ├── stop-cluster.sh                    # Stop cluster helper
-│   └── test_read_lease.sh                 # Read lease benchmark
-├── test_follower_recovery.sh              # Follower recovery test
-├── test_concurrent_writes.sh              # Concurrent write test
+│   └── stop-cluster.sh                    # Stop cluster helper
+├── start_demo.sh                          # Build and launch the full stack
 └── pom.xml                                # Maven configuration
 ```
 
@@ -253,7 +300,7 @@ raft-cache/
 
 ### ✅ Completed Features
 
-**Core Raft (Days 1-6)**
+**Core Raft**
 - [x] Leader election with randomized timeouts
 - [x] Log replication with majority quorum
 - [x] State machine (key-value store)
@@ -261,7 +308,7 @@ raft-cache/
 - [x] Network communication (Netty)
 - [x] REST API for client operations
 
-**Advanced Features (Day 1-2)**
+**Advanced Features**
 - [x] ReadIndex protocol for linearizable reads
 - [x] Read Lease optimization (105x speedup)
 - [x] Snapshot creation and restoration
@@ -269,15 +316,14 @@ raft-cache/
 - [x] ML-based cache eviction
 - [x] Multiple consistency levels (STRONG/LEASE/EVENTUAL)
 
-**Testing & Quality (Day 3)**
-- [x] Follower recovery test
-- [x] Concurrent writes test
+**Testing & Quality**
+- [x] JUnit suite across cache, config, network, persistence and replication
+- [x] ML service smoke test asserting frequency outranks recency
 - [x] Bug fix: Snapshot/log index mismatch
-- [x] Comprehensive documentation
 
 ### Performance Benchmarks
 
-**Read Latency** (from test_read_lease.sh):
+**Read Latency** (local 3-node cluster):
 - **STRONG**: ~50-100ms (ReadIndex protocol with heartbeat)
 - **LEASE**: ~0.5-1ms (lease-based, 105x faster)
 - **EVENTUAL**: ~0.3-0.5ms (local read, fastest)
@@ -298,48 +344,49 @@ Each node has a YAML configuration file:
 
 ```yaml
 # config/node1.yaml
-nodeId: node1
-raftPort: 9001
-httpPort: 8081
-dataDir: data/node1
-peers:
-  - nodeId: node2
-    host: localhost
-    port: 9002
-  - nodeId: node3
-    host: localhost
-    port: 9003
+node:
+  id: node1
+  raftPort: 9001
+  httpPort: 8081
+  dataDir: data/node1
+
+cluster:
+  nodes:
+    - id: node1
+      raftAddress: localhost:9001
+      httpAddress: localhost:8081
+    - id: node2
+      raftAddress: localhost:9002
+      httpAddress: localhost:8082
+    - id: node3
+      raftAddress: localhost:9003
+      httpAddress: localhost:8083
 ```
+
+Cache capacity is set per node with `-Dcache.max.size=N` or the
+`CACHE_MAX_SIZE` environment variable, and the ML service URL with
+`-Dml.service.url` or `ML_SERVICE_URL`.
 
 ## Testing
 
 ### Test Suite
 
-1. **Follower Recovery Test** (`test_follower_recovery.sh`)
-   - Writes 30 keys, waits for replication
-   - Kills follower, writes 20 more keys
-   - Restarts follower and verifies catch-up
-   - **Pass Criteria**: ≥8/10 old keys, ≥7/10 new keys
+1. **Java unit and integration tests** (`mvn test`)
+   - Cache store, cluster configuration parsing, Netty messaging,
+     persistent state, term management and log replication
+   - The election tests bind ports 8001-8003 and fail if those are taken
 
-2. **Concurrent Writes Test** (`test_concurrent_writes.sh`)
-   - Launches 4 concurrent clients
-   - Each writes 30 unique keys (120 total)
-   - Verifies data consistency and deduplication
-   - **Pass Criteria**: ≥90% success, ≥90% consistency
+2. **ML service smoke test** (`ml-service/test_ml_service.sh`)
+   - Exercises `/health`, `/model` and `/predict`
+   - Asserts a key touched once a moment ago ranks below a frequently used
+     key that has been idle longer - the case LRU gets wrong
 
-3. **Read Lease Benchmark** (`scripts/test_read_lease.sh`)
-   - Measures read latency across consistency levels
-   - Validates 105x speedup with lease-based reads
-
-### Running Tests
+3. **Model training report** (`python ml-service/train_model.py`)
+   - Prints accuracy, ROC AUC, feature importance and the LRU/LFU baselines
 
 ```bash
-# Run all tests
-./test_follower_recovery.sh
-./test_concurrent_writes.sh
-./scripts/test_read_lease.sh
-
-# Expected output: All tests PASSED
+mvn test
+./ml-service/test_ml_service.sh
 ```
 
 ## Known Issues & Limitations
@@ -362,9 +409,7 @@ peers:
 
 ## Documentation
 
-- **[DAY2_COMPLETION_SUMMARY.md](DAY2_COMPLETION_SUMMARY.md)**: ReadIndex, Read Lease, ML Eviction, Snapshots
-- **[DAY3_TEST_FINDINGS.md](DAY3_TEST_FINDINGS.md)**: Detailed test analysis and bug findings
-- **[DAY3_SUMMARY.md](DAY3_SUMMARY.md)**: Executive summary of Day 3 work
+- **[ml-service/README.md](ml-service/README.md)**: Zipfian workload, feature set, training pipeline and prediction API
 
 ## Technology Stack
 

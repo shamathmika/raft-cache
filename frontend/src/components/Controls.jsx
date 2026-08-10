@@ -41,7 +41,6 @@ const Controls = ({ nodes, onOperationComplete, onKeyChange }) => {
     setLoading(true)
     setResult(null)
     try {
-      // Pick a random node to demonstrate consistency
       // For lease read, we ideally want to hit the leader to see the lease effect
       // For eventual, we can hit any follower
       let targetNode = nodes.find(n => n.state === 'LEADER' && n.active)

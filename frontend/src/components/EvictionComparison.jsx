@@ -1,6 +1,7 @@
 import React, { useState } from 'react'
 import { Scale, Brain, Clock, CheckCircle, XCircle, Play, RotateCcw } from 'lucide-react'
 import axios from 'axios'
+import { fetchPredictions } from '../utils/mlService'
 
 const EvictionComparison = ({ nodes }) => {
   const [running, setRunning] = useState(false)
@@ -22,10 +23,8 @@ const EvictionComparison = ({ nodes }) => {
       const leader = nodes.find(n => n.state === 'LEADER' && n.active) || nodes[0]
       const baseUrl = `http://localhost:${leader.port}`
 
-      // Step 1: Clear and setup
       addLog('Setting up comparison scenario...', 'info')
 
-      // Create keys with specific access patterns
       const keys = ['config-data', 'user-session', 'temp-file']
 
       for (const key of keys) {
@@ -37,64 +36,42 @@ const EvictionComparison = ({ nodes }) => {
       }
       addLog('Created 3 cache keys: config-data, user-session, temp-file', 'success')
 
-      // Step 2: Generate access patterns
       setStep(2)
       addLog('Generating access patterns...', 'info')
 
-      // Access config-data many times (frequently used)
       for (let i = 0; i < 50; i++) {
         await axios.get(`${baseUrl}/cache/config-data`)
       }
       addLog('config-data: Accessed 50 times (frequently used)', 'success')
 
-      // Access user-session moderately
       for (let i = 0; i < 20; i++) {
         await axios.get(`${baseUrl}/cache/user-session`)
       }
       addLog('user-session: Accessed 20 times (moderately used)', 'success')
 
-      // Access temp-file just once (rarely used)
       await axios.get(`${baseUrl}/cache/temp-file`)
       addLog('temp-file: Accessed 1 time (rarely used)', 'success')
 
-      // Step 3: Wait a moment so config-data becomes "older"
       setStep(3)
       addLog('Waiting 2 seconds to age the access times...', 'info')
       await new Promise(r => setTimeout(r, 2000))
 
-      // Access temp-file once more to make it "most recent" for LRU
       await axios.get(`${baseUrl}/cache/temp-file`)
       addLog('Accessed temp-file again - now it has the most recent timestamp', 'warning')
 
-      // Step 4: Get stats and predictions
       setStep(4)
       addLog('Analyzing eviction strategies...', 'info')
 
       const statsRes = await axios.get(`${baseUrl}/cache/access-stats`)
       const stats = statsRes.data.stats
 
-      // Calculate what LRU would evict (oldest lastAccessTime)
+      // LRU would evict the oldest lastAccessTime
       const sortedByLRU = [...stats].sort((a, b) => a.lastAccessTime - b.lastAccessTime)
       const lruEviction = sortedByLRU[0]
 
-      // Get ML prediction
-      const mlPayload = {
-        keys: stats.map(item => ({
-          key: item.key,
-          access_count: item.totalAccessCount,
-          last_access_ms: item.lastAccessTime,
-          access_count_hour: item.accessCountHour,
-          access_count_day: item.accessCountDay,
-          avg_interval_ms: 0
-        })),
-        currentTime: Date.now()
-      }
-
-      const mlRes = await axios.post('http://localhost:5001/predict', mlPayload)
-      const predictions = mlRes.data.predictions.sort((a, b) => a.probability - b.probability)
+      const predictions = await fetchPredictions(stats)
       const mlEviction = predictions[0]
 
-      // Step 5: Show results
       setStep(5)
 
       const finalResults = {

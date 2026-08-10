@@ -7,14 +7,12 @@ import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * LRU (Least Recently Used) eviction policy.
- *
  * Evicts the keys that were accessed least recently.
  */
 public class LRUEvictionPolicy implements EvictionPolicy {
     private static final Logger logger = LoggerFactory.getLogger(LRUEvictionPolicy.class);
 
-    private final Map<String, Long> accessTimes;  // key -> last access timestamp
+    private final Map<String, Long> accessTimes;
 
     public LRUEvictionPolicy() {
         this.accessTimes = new ConcurrentHashMap<>();
@@ -26,16 +24,12 @@ public class LRUEvictionPolicy implements EvictionPolicy {
             return Collections.emptyList();
         }
 
-        // Sort keys by access time (oldest first)
         List<Map.Entry<String, Long>> entries = new ArrayList<>();
         for (String key : currentData.keySet()) {
-            long accessTime = accessTimes.getOrDefault(key, 0L);
-            entries.add(new AbstractMap.SimpleEntry<>(key, accessTime));
+            entries.add(new AbstractMap.SimpleEntry<>(key, accessTimes.getOrDefault(key, 0L)));
         }
-
         entries.sort(Comparator.comparingLong(Map.Entry::getValue));
 
-        // Select the oldest 'count' keys
         List<String> keysToEvict = new ArrayList<>();
         for (int i = 0; i < Math.min(count, entries.size()); i++) {
             keysToEvict.add(entries.get(i).getKey());
@@ -55,10 +49,8 @@ public class LRUEvictionPolicy implements EvictionPolicy {
         return "LRU";
     }
 
-    /**
-     * Remove tracking for an evicted key
-     */
-    public void removeKey(String key) {
+    @Override
+    public void onEvicted(String key) {
         accessTimes.remove(key);
     }
 }
