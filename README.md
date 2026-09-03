@@ -407,10 +407,6 @@ mvn test
 - [ ] Monitoring and metrics export (Prometheus)
 - [ ] Leader transfer for rolling upgrades
 
-## Documentation
-
-- **[ml-service/README.md](ml-service/README.md)**: Zipfian workload, feature set, training pipeline and prediction API
-
 ## Technology Stack
 
 ### Java Backend
