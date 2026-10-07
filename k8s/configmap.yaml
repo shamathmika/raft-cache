@@ -1,0 +1,20 @@
+# Cluster config shared by the Raft pods and the batch jobs.
+# To change the cluster size: edit CLUSTER_MEMBERS and the StatefulSet replicas together.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: raft-cache-config
+  namespace: raft-cache
+data:
+  # Stable per-pod DNS names from the headless Service (pod ordinal = node id)
+  CLUSTER_MEMBERS: >-
+    raft-cache-0=raft-cache-0.raft-cache-headless:9090,
+    raft-cache-1=raft-cache-1.raft-cache-headless:9090,
+    raft-cache-2=raft-cache-2.raft-cache-headless:9090,
+    raft-cache-3=raft-cache-3.raft-cache-headless:9090,
+    raft-cache-4=raft-cache-4.raft-cache-headless:9090
+  GRPC_PORT: "9090"
+  HTTP_PORT: "8080"
+  # Wider election timeout than the local default (150ms): pods share one kind node
+  RAFT_ELECTION_TIMEOUT_MS: "500"
+  CACHE_MAX_SIZE: "100000"

@@ -1,0 +1,34 @@
+# Submitted to the Kueue LocalQueue; Kueue unsuspends it once quota is available.
+# kubectl create (not apply) so the job can be submitted repeatedly.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  generateName: raft-snapshot-
+  namespace: raft-cache
+  labels:
+    kueue.x-k8s.io/queue-name: raft-batch
+    app: raft-snapshot
+spec:
+  suspend: true
+  # no retries: a failed verification must fail the job, not be retried away
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        app: raft-snapshot
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: snapshot
+          image: raft-cache:dev
+          imagePullPolicy: IfNotPresent
+          command: ["java", "-cp", "/app/raft-cache.jar", "com.distributed.cache.jobs.SnapshotJob"]
+          envFrom:
+            - configMapRef:
+                name: raft-cache-config
+          resources:
+            requests:
+              cpu: 250m
+              memory: 256Mi
+            limits:
+              memory: 256Mi

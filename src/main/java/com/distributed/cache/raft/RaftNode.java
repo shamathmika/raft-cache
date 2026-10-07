@@ -9,6 +9,7 @@ import com.distributed.cache.grpc.RaftServiceGrpc;
 import com.distributed.cache.grpc.RequestVoteRequest;
 import com.distributed.cache.grpc.RequestVoteResponse;
 import com.distributed.cache.network.CacheGrpcService;
+import com.distributed.cache.network.GrpcChannels;
 import com.distributed.cache.network.RaftGrpcService;
 import com.distributed.cache.persistence.PersistentState;
 import com.distributed.cache.replication.FollowerReplicator;
@@ -17,7 +18,6 @@ import com.distributed.cache.replication.RaftLog;
 import com.distributed.cache.store.KeyValueStore;
 import io.grpc.ConnectivityState;
 import io.grpc.Grpc;
-import io.grpc.InsecureChannelCredentials;
 import io.grpc.InsecureServerCredentials;
 import io.grpc.ManagedChannel;
 import io.grpc.Server;
@@ -149,9 +149,7 @@ public class RaftNode {
                 .start();
 
         for (Map.Entry<String, String> peer : peers.entrySet()) {
-            channels.put(peer.getKey(), Grpc.newChannelBuilder(peer.getValue(), InsecureChannelCredentials.create())
-                    .maxInboundMessageSize(MAX_MESSAGE_BYTES)
-                    .build());
+            channels.put(peer.getKey(), GrpcChannels.forTarget(peer.getValue()));
         }
 
         running = true;

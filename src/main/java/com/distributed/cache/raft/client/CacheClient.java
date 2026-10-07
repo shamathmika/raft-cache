@@ -12,8 +12,7 @@ import com.distributed.cache.grpc.SnapshotRequest;
 import com.distributed.cache.grpc.SnapshotResponse;
 import com.distributed.cache.grpc.StatusRequest;
 import com.distributed.cache.grpc.StatusResponse;
-import io.grpc.Grpc;
-import io.grpc.InsecureChannelCredentials;
+import com.distributed.cache.network.GrpcChannels;
 import io.grpc.ManagedChannel;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
@@ -91,10 +90,7 @@ public class CacheClient implements AutoCloseable {
     }
 
     private CacheServiceGrpc.CacheServiceBlockingStub stub(String address) {
-        ManagedChannel channel = channels.computeIfAbsent(address,
-                a -> Grpc.newChannelBuilder(a, InsecureChannelCredentials.create())
-                        .maxInboundMessageSize(64 * 1024 * 1024)
-                        .build());
+        ManagedChannel channel = channels.computeIfAbsent(address, GrpcChannels::forTarget);
         return CacheServiceGrpc.newBlockingStub(channel).withDeadlineAfter(RPC_TIMEOUT_MS, TimeUnit.MILLISECONDS);
     }
 

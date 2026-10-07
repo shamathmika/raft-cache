@@ -1,0 +1,45 @@
+# Kueue: batch jobs in the raft-cache namespace are admitted against this quota.
+# The serving StatefulSet has no queue-name label, so Kueue leaves it alone.
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ResourceFlavor
+metadata:
+  name: default-flavor
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ClusterQueue
+metadata:
+  name: raft-batch-cq
+spec:
+  namespaceSelector: {}
+  queueingStrategy: BestEffortFIFO
+  resourceGroups:
+    - coveredResources: ["cpu", "memory"]
+      flavors:
+        - name: default-flavor
+          resources:
+            # Deliberately small: a benchmark (500m) plus a snapshot (250m) and a
+            # backup (250m) fit; anything more waits in the queue.
+            - name: cpu
+              nominalQuota: "1"
+            - name: memory
+              nominalQuota: 2Gi
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: LocalQueue
+metadata:
+  name: raft-batch
+  namespace: raft-cache
+spec:
+  clusterQueue: raft-batch-cq
+---
+# Shared volume for benchmark results and snapshot backups
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: raft-batch-results
+  namespace: raft-cache
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 1Gi

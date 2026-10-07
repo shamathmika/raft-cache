@@ -1,0 +1,51 @@
+# Submitted to the Kueue LocalQueue; Kueue unsuspends it once quota is available.
+# kubectl create (not apply) so the job can be submitted repeatedly.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  generateName: raft-benchmark-
+  namespace: raft-cache
+  labels:
+    kueue.x-k8s.io/queue-name: raft-batch
+    app: raft-benchmark
+spec:
+  suspend: true
+  # no retries: a failed verification must fail the job, not be retried away
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        app: raft-benchmark
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: benchmark
+          image: raft-cache:dev
+          imagePullPolicy: IfNotPresent
+          command: ["java", "-cp", "/app/raft-cache.jar", "com.distributed.cache.jobs.BenchmarkJob"]
+          envFrom:
+            - configMapRef:
+                name: raft-cache-config
+          env:
+            - name: OPS
+              value: "20000"
+            - name: CONCURRENCY
+              value: "16"
+            - name: READ_RATIO
+              value: "0.8"
+            - name: READ_MODE
+              value: MIXED
+          resources:
+            requests:
+              cpu: 500m
+              memory: 512Mi
+            limits:
+              memory: 512Mi
+          volumeMounts:
+            - name: results
+              mountPath: /results
+              subPath: benchmarks
+      volumes:
+        - name: results
+          persistentVolumeClaim:
+            claimName: raft-batch-results

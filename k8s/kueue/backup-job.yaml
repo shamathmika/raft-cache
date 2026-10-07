@@ -1,0 +1,42 @@
+# Submitted to the Kueue LocalQueue; Kueue unsuspends it once quota is available.
+# kubectl create (not apply) so the job can be submitted repeatedly.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  generateName: raft-backup-
+  namespace: raft-cache
+  labels:
+    kueue.x-k8s.io/queue-name: raft-batch
+    app: raft-backup
+spec:
+  suspend: true
+  # no retries: a failed verification must fail the job, not be retried away
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        app: raft-backup
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: backup
+          image: raft-cache:dev
+          imagePullPolicy: IfNotPresent
+          command: ["java", "-cp", "/app/raft-cache.jar", "com.distributed.cache.jobs.BackupJob"]
+          envFrom:
+            - configMapRef:
+                name: raft-cache-config
+          resources:
+            requests:
+              cpu: 250m
+              memory: 256Mi
+            limits:
+              memory: 256Mi
+          volumeMounts:
+            - name: results
+              mountPath: /backup
+              subPath: backups
+      volumes:
+        - name: results
+          persistentVolumeClaim:
+            claimName: raft-batch-results

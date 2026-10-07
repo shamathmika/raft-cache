@@ -1,0 +1,69 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: raft-cache
+  namespace: raft-cache
+spec:
+  serviceName: raft-cache-headless
+  replicas: 5
+  # Start all pods at once: none can become Ready until a quorum is up
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app: raft-cache
+  template:
+    metadata:
+      labels:
+        app: raft-cache
+    spec:
+      terminationGracePeriodSeconds: 15
+      containers:
+        - name: raft-cache
+          image: raft-cache:dev
+          imagePullPolicy: IfNotPresent
+          envFrom:
+            - configMapRef:
+                name: raft-cache-config
+          env:
+            - name: NODE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          ports:
+            - name: grpc
+              containerPort: 9090
+            - name: http
+              containerPort: 8080
+          volumeMounts:
+            - name: data
+              mountPath: /app/data
+          resources:
+            requests:
+              cpu: 100m
+              memory: 384Mi
+            limits:
+              memory: 512Mi
+          # Ready = this node is leader or hears from one (it can serve and forward)
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 3
+            failureThreshold: 2
+          # Live = the process answers; a follower cut off from the leader is not dead
+          livenessProbe:
+            httpGet:
+              path: /status
+              port: http
+            initialDelaySeconds: 20
+            periodSeconds: 10
+            failureThreshold: 3
+  # Raft log, term/vote state and snapshots survive pod restarts and rescheduling
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 1Gi
