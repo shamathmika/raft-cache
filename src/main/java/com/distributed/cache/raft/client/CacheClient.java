@@ -1,241 +1,164 @@
 package com.distributed.cache.raft.client;
 
-import com.distributed.cache.raft.api.ClientResponse;
-import com.google.gson.Gson;
-import com.google.gson.JsonObject;
+import com.distributed.cache.grpc.CacheServiceGrpc;
+import com.distributed.cache.grpc.DeleteRequest;
+import com.distributed.cache.grpc.DeleteResponse;
+import com.distributed.cache.grpc.GetRequest;
+import com.distributed.cache.grpc.GetResponse;
+import com.distributed.cache.grpc.PutRequest;
+import com.distributed.cache.grpc.PutResponse;
+import com.distributed.cache.grpc.ReadMode;
+import com.distributed.cache.grpc.SnapshotRequest;
+import com.distributed.cache.grpc.SnapshotResponse;
+import com.distributed.cache.grpc.StatusRequest;
+import com.distributed.cache.grpc.StatusResponse;
+import io.grpc.Grpc;
+import io.grpc.InsecureChannelCredentials;
+import io.grpc.ManagedChannel;
+import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
-import java.time.Duration;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 
 /**
- * CacheClient: command-line client to interact with the distributed Raft-based
- * cache.
+ * gRPC client for the Raft cache. Any node accepts any request (followers forward to
+ * the leader), so the client just rotates through the given addresses on retryable
+ * errors until the operation succeeds or the retry budget is spent.
  *
- * Commands:
- * put <key> <value>
- * get <key>
- * delete <key>
- * status
- * connect <nodeIndex>
+ * Writes carry this client's id and a sequence number, so a retried write is applied
+ * at most once. Writes are serialized per client to keep that guarantee; use one
+ * client per thread for parallel writes.
+ *
+ * CLI: java -cp raft-cache.jar com.distributed.cache.raft.client.CacheClient \
+ *          host:9090[,host:9091...] put KEY VALUE | get KEY [STRONG|LEASE|EVENTUAL] | delete KEY | status
  */
-public class CacheClient {
-
+public class CacheClient implements AutoCloseable {
     private static final Logger logger = LoggerFactory.getLogger(CacheClient.class);
-    private static final int TIMEOUT_MS = 5000;
+    private static final long RPC_TIMEOUT_MS = 5000;
+    private static final long RETRY_BUDGET_MS = 20_000;
 
-    private final List<String> clusterHttpAddresses;
-    private final HttpClient httpClient;
-    private final Gson gson = new Gson();
-
-    private final String clientId;
+    private final List<String> addresses;
+    private final Map<String, ManagedChannel> channels = new ConcurrentHashMap<>();
+    private final String clientId = UUID.randomUUID().toString();
     private long sequenceNumber = 0;
-    private int currentNodeIndex = 0;
+    private volatile int current = 0;
 
-    public CacheClient(List<String> clusterHttpAddresses) {
-        this.clusterHttpAddresses = clusterHttpAddresses;
-        this.httpClient = HttpClient.newBuilder()
-                .connectTimeout(Duration.ofMillis(1000))
-                .build();
-        this.clientId = UUID.randomUUID().toString();
-    }
-
-    private long nextSeq() {
-        return ++sequenceNumber;
-    }
-
-    private String currentNodeAddress() {
-        return clusterHttpAddresses.get(currentNodeIndex);
-    }
-
-    // -------------------------------------------------------------------------
-    // PUT
-    // -------------------------------------------------------------------------
-    public void put(String key, String value) throws Exception {
-        long start = System.currentTimeMillis();
-
-        JsonObject req = new JsonObject();
-        req.addProperty("clientId", clientId);
-        req.addProperty("sequenceNumber", nextSeq());
-        req.addProperty("key", key);
-        req.addProperty("value", value);
-        String body = gson.toJson(req);
-
-        String url = currentNodeAddress() + "/cache/" + key;
-        HttpRequest request = HttpRequest.newBuilder()
-                .uri(URI.create(url))
-                .timeout(Duration.ofMillis(TIMEOUT_MS))
-                .header("Content-Type", "application/json")
-                .POST(HttpRequest.BodyPublishers.ofString(body))
-                .build();
-
-        HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
-        long latency = System.currentTimeMillis() - start;
-
-        if (response.statusCode() == 307) {
-            System.out.println("Redirected to leader...");
-            String location = response.headers().firstValue("Location").orElse("unknown");
-            System.out.println("→ " + location);
-            return;
+    public CacheClient(List<String> addresses) {
+        if (addresses.isEmpty()) {
+            throw new IllegalArgumentException("At least one address is required");
         }
-
-        ClientResponse resp = gson.fromJson(response.body(), ClientResponse.class);
-        if (resp.isSuccess()) {
-            System.out.printf("✅ PUT success: %s=%s (%.2f ms)%n", key, value, (double) latency);
-        } else {
-            System.out.printf("❌ PUT failed: %s (%s)%n", key, resp.getErrorMessage());
-        }
+        this.addresses = List.copyOf(addresses);
     }
 
-    // -------------------------------------------------------------------------
-    // GET
-    // -------------------------------------------------------------------------
-    public void get(String key) throws Exception {
-        long start = System.currentTimeMillis();
-        String url = currentNodeAddress() + "/cache/" + key;
-        HttpRequest request = HttpRequest.newBuilder()
-                .uri(URI.create(url))
-                .timeout(Duration.ofMillis(TIMEOUT_MS))
-                .GET()
-                .build();
-
-        HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
-        long latency = System.currentTimeMillis() - start;
-
-        if (response.statusCode() == 404) {
-            System.out.printf("🔍 Key '%s' not found (%.2f ms)%n", key, (double) latency);
-            return;
-        }
-
-        ClientResponse resp = gson.fromJson(response.body(), ClientResponse.class);
-        System.out.printf("📦 GET %s = %s (%.2f ms)%n", key, resp.getValue(), (double) latency);
+    /** Comma-separated host:port list. */
+    public CacheClient(String addresses) {
+        this(Arrays.stream(addresses.split(",")).map(String::trim).filter(s -> !s.isEmpty()).toList());
     }
 
-    // -------------------------------------------------------------------------
-    // DELETE
-    // -------------------------------------------------------------------------
-    public void delete(String key) throws Exception {
-        long start = System.currentTimeMillis();
-
-        JsonObject req = new JsonObject();
-        req.addProperty("clientId", clientId);
-        req.addProperty("sequenceNumber", nextSeq());
-        req.addProperty("key", key);
-
-        String body = gson.toJson(req);
-
-        String url = currentNodeAddress() + "/cache/" + key;
-        HttpRequest request = HttpRequest.newBuilder()
-                .uri(URI.create(url))
-                .timeout(Duration.ofMillis(TIMEOUT_MS))
-                .header("Content-Type", "application/json")
-                .method("DELETE", HttpRequest.BodyPublishers.ofString(body))
-                .build();
-
-        HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
-        long latency = System.currentTimeMillis() - start;
-
-        ClientResponse resp = gson.fromJson(response.body(), ClientResponse.class);
-        if (resp.isSuccess()) {
-            System.out.printf("🗑️ DELETE success: %s (%.2f ms)%n", key, (double) latency);
-        } else {
-            System.out.printf("❌ DELETE failed: %s (%s)%n", key, resp.getErrorMessage());
-        }
+    public synchronized PutResponse put(String key, String value) {
+        PutRequest request = PutRequest.newBuilder()
+                .setKey(key).setValue(value).setClientId(clientId).setSequence(++sequenceNumber).build();
+        return withRetry(stub -> stub.put(request));
     }
 
-    // -------------------------------------------------------------------------
-    // STATUS
-    // -------------------------------------------------------------------------
-    public void status() throws Exception {
-        System.out.println("Cluster Status:");
-        System.out.println("Node ID | Role | Term | CommitIndex | LogSize");
-        System.out.println("---------------------------------------------");
-        for (String addr : clusterHttpAddresses) {
-            String url = addr + "/status";
-            HttpRequest request = HttpRequest.newBuilder()
-                    .uri(URI.create(url))
-                    .timeout(Duration.ofMillis(TIMEOUT_MS))
-                    .GET()
-                    .build();
+    public synchronized DeleteResponse delete(String key) {
+        DeleteRequest request = DeleteRequest.newBuilder()
+                .setKey(key).setClientId(clientId).setSequence(++sequenceNumber).build();
+        return withRetry(stub -> stub.delete(request));
+    }
+
+    public GetResponse get(String key, ReadMode mode) {
+        GetRequest request = GetRequest.newBuilder().setKey(key).setMode(mode).build();
+        return withRetry(stub -> stub.get(request));
+    }
+
+    /** Status of one specific node (no retry or rotation). */
+    public StatusResponse status(String address) {
+        return stub(address).status(StatusRequest.getDefaultInstance());
+    }
+
+    /** Snapshot one specific node. */
+    public SnapshotResponse takeSnapshot(String address, SnapshotRequest request) {
+        return stub(address).withDeadlineAfter(30, TimeUnit.SECONDS).takeSnapshot(request);
+    }
+
+    private CacheServiceGrpc.CacheServiceBlockingStub stub(String address) {
+        ManagedChannel channel = channels.computeIfAbsent(address,
+                a -> Grpc.newChannelBuilder(a, InsecureChannelCredentials.create())
+                        .maxInboundMessageSize(64 * 1024 * 1024)
+                        .build());
+        return CacheServiceGrpc.newBlockingStub(channel).withDeadlineAfter(RPC_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+    }
+
+    private <T> T withRetry(Function<CacheServiceGrpc.CacheServiceBlockingStub, T> call) {
+        long deadline = System.currentTimeMillis() + RETRY_BUDGET_MS;
+        long backoff = 50;
+        while (true) {
+            String address = addresses.get(Math.floorMod(current, addresses.size()));
             try {
-                HttpResponse<String> resp = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
-                Map<?, ?> json = gson.fromJson(resp.body(), Map.class);
-                System.out.printf("%-8s | %-8s | %-4s | %-12s | %-6s%n",
-                        json.get("nodeId"), json.get("role"),
-                        json.get("currentTerm"), json.get("commitIndex"), json.get("logSize"));
-            } catch (Exception e) {
-                System.out.printf("%-8s | %-8s | %-4s | %-12s | %-6s%n",
-                        addr, "DOWN", "-", "-", "-");
+                return call.apply(stub(address));
+            } catch (StatusRuntimeException e) {
+                Status.Code code = e.getStatus().getCode();
+                // CANCELLED is what a node that dies mid-request looks like (stream reset).
+                // Retrying is safe: writes are deduplicated by clientId/sequence.
+                boolean retryable = code == Status.Code.UNAVAILABLE || code == Status.Code.DEADLINE_EXCEEDED
+                        || code == Status.Code.CANCELLED;
+                if (!retryable || System.currentTimeMillis() + backoff > deadline) {
+                    throw e;
+                }
+                logger.debug("{} failed ({}), retrying on the next node", address, e.getStatus());
+                current++;
+                sleep(backoff);
+                backoff = Math.min(backoff * 2, 1000);
             }
         }
     }
 
-    // -------------------------------------------------------------------------
-    // CONNECT
-    // -------------------------------------------------------------------------
-    public void connectToNode(int index) {
-        if (index < 0 || index >= clusterHttpAddresses.size()) {
-            System.out.println("Invalid node index");
-            return;
+    private static void sleep(long ms) {
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw Status.CANCELLED.asRuntimeException();
         }
-        currentNodeIndex = index;
-        System.out.println("Switched to node: " + currentNodeAddress());
     }
 
-    // -------------------------------------------------------------------------
-    // MAIN
-    // -------------------------------------------------------------------------
-    public static void main(String[] args) throws Exception {
-        ClientConfig config = ClientConfig.load("client-config.yaml");
-        List<String> cluster = config.getNodes().stream()
-                .map(n -> n.get("httpAddress"))
-                .toList();
+    @Override
+    public void close() {
+        channels.values().forEach(ManagedChannel::shutdownNow);
+    }
 
-        CacheClient client = new CacheClient(cluster);
-
-        if (args.length < 1) {
-            System.out.println("Usage: put|get|delete|status|connect");
-            return;
+    public static void main(String[] args) {
+        if (args.length < 2) {
+            System.err.println("Usage: CacheClient host:port[,host:port...] put KEY VALUE | get KEY [MODE] | delete KEY | status");
+            System.exit(1);
         }
-
-        switch (args[0].toLowerCase()) {
-            case "put" -> {
-                if (args.length < 3) {
-                    System.out.println("Usage: put <key> <value>");
-                    return;
+        try (CacheClient client = new CacheClient(args[0])) {
+            switch (args[1]) {
+                case "put" -> System.out.println(client.put(args[2], args[3]));
+                case "get" -> System.out.println(client.get(args[2],
+                        args.length > 3 ? ReadMode.valueOf(args[3].toUpperCase()) : ReadMode.STRONG));
+                case "delete" -> System.out.println(client.delete(args[2]));
+                case "status" -> client.addresses.forEach(a -> {
+                    try {
+                        System.out.println(client.status(a));
+                    } catch (StatusRuntimeException e) {
+                        System.out.println(a + ": " + e.getStatus());
+                    }
+                });
+                default -> {
+                    System.err.println("Unknown command " + args[1]);
+                    System.exit(1);
                 }
-                client.put(args[1], args[2]);
             }
-            case "get" -> {
-                if (args.length < 2) {
-                    System.out.println("Usage: get <key>");
-                    return;
-                }
-                client.get(args[1]);
-            }
-            case "delete" -> {
-                if (args.length < 2) {
-                    System.out.println("Usage: delete <key>");
-                    return;
-                }
-                client.delete(args[1]);
-            }
-            case "status" -> client.status();
-            case "connect" -> {
-                if (args.length < 2) {
-                    System.out.println("Usage: connect <nodeIndex>");
-                    return;
-                }
-                client.connectToNode(Integer.parseInt(args[1]));
-            }
-            default -> System.out.println("Unknown command");
         }
     }
 }

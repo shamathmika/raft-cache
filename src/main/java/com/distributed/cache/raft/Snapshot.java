@@ -1,5 +1,6 @@
 package com.distributed.cache.raft;
 
+import com.distributed.cache.grpc.SnapshotData;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -7,6 +8,8 @@ import java.io.*;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
+import java.util.HashMap;
 import java.util.Map;
 
 /**
@@ -52,6 +55,20 @@ public class Snapshot implements Serializable {
         return timestamp;
     }
 
+    public SnapshotData toProto() {
+        return SnapshotData.newBuilder()
+                .setLastIncludedIndex(lastIncludedIndex)
+                .setLastIncludedTerm(lastIncludedTerm)
+                .putAllData(data)
+                .putAllClientSequences(lastAppliedSequence)
+                .build();
+    }
+
+    public static Snapshot fromProto(SnapshotData proto) {
+        return new Snapshot(proto.getLastIncludedIndex(), (int) proto.getLastIncludedTerm(),
+                new HashMap<>(proto.getDataMap()), new HashMap<>(proto.getClientSequencesMap()));
+    }
+
     /**
      * Save this snapshot to disk.
      *
@@ -60,15 +77,28 @@ public class Snapshot implements Serializable {
      */
     public boolean saveToDisk(String nodeId) {
         try {
-            Path snapshotsDir = Paths.get("data", nodeId, "snapshots");
+            Path snapshotsDir = snapshotsDir(nodeId);
             Files.createDirectories(snapshotsDir);
 
             String filename = String.format("snapshot-%d-%d.dat", lastIncludedIndex, timestamp);
             Path snapshotPath = snapshotsDir.resolve(filename);
 
-            try (FileOutputStream fos = new FileOutputStream(snapshotPath.toFile());
+            // Write to a temp file and rename, so a crash never leaves a half-written snapshot
+            Path tmpPath = snapshotsDir.resolve(filename + ".tmp");
+            try (FileOutputStream fos = new FileOutputStream(tmpPath.toFile());
                  ObjectOutputStream oos = new ObjectOutputStream(fos)) {
                 oos.writeObject(this);
+                fos.getFD().sync();
+            }
+            Files.move(tmpPath, snapshotPath, StandardCopyOption.ATOMIC_MOVE);
+
+            // Only the newest snapshot is ever loaded; drop the older ones
+            File[] old = snapshotsDir.toFile().listFiles((dir, name) ->
+                    name.startsWith("snapshot-") && name.endsWith(".dat") && !name.equals(filename));
+            if (old != null) {
+                for (File f : old) {
+                    Files.deleteIfExists(f.toPath());
+                }
             }
 
             logger.info("Snapshot saved: {} (lastIndex={}, term={}, dataSize={})",
@@ -89,7 +119,7 @@ public class Snapshot implements Serializable {
      */
     public static Snapshot loadFromDisk(String nodeId) {
         try {
-            Path snapshotsDir = Paths.get("data", nodeId, "snapshots");
+            Path snapshotsDir = snapshotsDir(nodeId);
             if (!Files.exists(snapshotsDir)) {
                 logger.info("No snapshots directory found for node {}", nodeId);
                 return null;
@@ -144,6 +174,11 @@ public class Snapshot implements Serializable {
             logger.error("Failed to load snapshot", e);
             return null;
         }
+    }
+
+    /** Snapshots live next to the Raft log, under data/node-{id}/snapshots. */
+    static Path snapshotsDir(String nodeId) {
+        return Paths.get("data", "node-" + nodeId, "snapshots");
     }
 
     @Override

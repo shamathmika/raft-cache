@@ -5,11 +5,11 @@ import com.distributed.cache.store.KeyValueStore;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.util.Map;
-
 /**
  * SnapshotManager handles the creation and restoration of snapshots.
- * Snapshots are created when the log size exceeds SNAPSHOT_THRESHOLD.
+ * Snapshots are created when the log size exceeds SNAPSHOT_THRESHOLD, or on demand
+ * (TakeSnapshot RPC). The latest snapshot is kept in memory so the leader can send
+ * it to followers whose next entry has already been compacted away.
  */
 public class SnapshotManager {
     private static final Logger logger = LoggerFactory.getLogger(SnapshotManager.class);
@@ -18,20 +18,12 @@ public class SnapshotManager {
     private final String nodeId;
     private final RaftLog raftLog;
     private final KeyValueStore kvStore;
-    private int currentTerm;
+    private volatile Snapshot latest;
 
     public SnapshotManager(String nodeId, RaftLog raftLog, KeyValueStore kvStore) {
         this.nodeId = nodeId;
         this.raftLog = raftLog;
         this.kvStore = kvStore;
-        this.currentTerm = 0;
-    }
-
-    /**
-     * Update the current term (called by RaftNode when term changes)
-     */
-    public void setCurrentTerm(int currentTerm) {
-        this.currentTerm = currentTerm;
     }
 
     /**
@@ -46,53 +38,53 @@ public class SnapshotManager {
         if (logSize >= SNAPSHOT_THRESHOLD) {
             logger.info("Log size {} exceeds threshold {}, creating snapshot",
                        logSize, SNAPSHOT_THRESHOLD);
-            return createSnapshot();
+            return createSnapshot() != null;
         }
 
         return false;
     }
 
     /**
-     * Create a snapshot of the current state.
+     * Snapshot the state machine at lastApplied, persist it, then compact the log.
      *
-     * @return true if snapshot was created successfully, false otherwise
+     * @return the newest snapshot (possibly an existing one if nothing new was applied),
+     *         or null if nothing has been applied yet or saving failed
      */
-    public boolean createSnapshot() {
-        try {
-            long lastApplied = raftLog.getLastApplied();
-            if (lastApplied <= 0) {
-                logger.debug("No entries applied yet, skipping snapshot");
-                return false;
-            }
-
-            // Get the term of the last applied entry
-            LogEntry lastEntry = raftLog.getEntry(lastApplied);
-            int lastTerm = (lastEntry != null) ? lastEntry.getTerm() : currentTerm;
-
-            // Get the current state from KeyValueStore
-            Map<String, String> data = kvStore.getAllData();
-            Map<String, Long> lastAppliedSequence = kvStore.getLastAppliedSequence();
-
-            // Create snapshot
-            Snapshot snapshot = new Snapshot(lastApplied, lastTerm, data, lastAppliedSequence);
-
-            // Save to disk
-            if (!snapshot.saveToDisk(nodeId)) {
-                logger.error("Failed to save snapshot to disk");
-                return false;
-            }
-
-            // Compact the log - delete entries up to lastApplied
-            int deletedCount = raftLog.deleteEntriesUpTo(lastApplied);
-            logger.info("Snapshot created: lastIndex={}, term={}, dataSize={}, deletedEntries={}",
-                       lastApplied, lastTerm, data.size(), deletedCount);
-
-            return true;
-
-        } catch (Exception e) {
-            logger.error("Failed to create snapshot", e);
-            return false;
+    public synchronized Snapshot createSnapshot() {
+        Snapshot snapshot = kvStore.captureSnapshot();
+        if (snapshot.getLastIncludedIndex() <= 0) {
+            logger.debug("No entries applied yet, skipping snapshot");
+            return null;
         }
+        if (latest != null && snapshot.getLastIncludedIndex() <= latest.getLastIncludedIndex()) {
+            return latest;
+        }
+
+        if (!snapshot.saveToDisk(nodeId)) {
+            logger.error("Failed to save snapshot to disk");
+            return null;
+        }
+        latest = snapshot;
+
+        int deletedCount = raftLog.compact(snapshot.getLastIncludedIndex(), snapshot.getLastIncludedTerm());
+        logger.info("Snapshot created: lastIndex={}, term={}, dataSize={}, deletedEntries={}",
+                snapshot.getLastIncludedIndex(), snapshot.getLastIncludedTerm(),
+                snapshot.getData().size(), deletedCount);
+        return snapshot;
+    }
+
+    /**
+     * Install a snapshot sent by the leader: persist it, reset the log around it
+     * and replace the state machine contents.
+     */
+    public synchronized void installSnapshot(Snapshot snapshot) {
+        if (!snapshot.saveToDisk(nodeId)) {
+            throw new IllegalStateException("Failed to persist installed snapshot");
+        }
+        kvStore.installSnapshot(snapshot, raftLog);
+        latest = snapshot;
+        logger.info("Installed snapshot from leader: lastIndex={}, term={}, dataSize={}",
+                snapshot.getLastIncludedIndex(), snapshot.getLastIncludedTerm(), snapshot.getData().size());
     }
 
     /**
@@ -100,7 +92,7 @@ public class SnapshotManager {
      *
      * @return The loaded snapshot, or null if no snapshot exists
      */
-    public Snapshot loadLatestSnapshot() {
+    public synchronized Snapshot loadLatestSnapshot() {
         Snapshot snapshot = Snapshot.loadFromDisk(nodeId);
 
         if (snapshot == null) {
@@ -108,24 +100,19 @@ public class SnapshotManager {
             return null;
         }
 
-        try {
-            // Restore the state to KeyValueStore
-            kvStore.restoreFromSnapshot(snapshot.getData(), snapshot.getLastAppliedSequence());
+        kvStore.restoreFromSnapshot(snapshot.getData(), snapshot.getLastAppliedSequence());
+        raftLog.restoreSnapshotMeta(snapshot.getLastIncludedIndex(), snapshot.getLastIncludedTerm());
+        latest = snapshot;
 
-            // Update the log's lastApplied index
-            raftLog.setLastApplied(snapshot.getLastIncludedIndex());
+        logger.info("Snapshot restored: lastIndex={}, term={}, dataSize={}",
+                   snapshot.getLastIncludedIndex(),
+                   snapshot.getLastIncludedTerm(),
+                   snapshot.getData().size());
+        return snapshot;
+    }
 
-            logger.info("Snapshot restored: lastIndex={}, term={}, dataSize={}",
-                       snapshot.getLastIncludedIndex(),
-                       snapshot.getLastIncludedTerm(),
-                       snapshot.getData().size());
-
-            return snapshot;
-
-        } catch (Exception e) {
-            logger.error("Failed to restore from snapshot", e);
-            return null;
-        }
+    public Snapshot getLatestSnapshot() {
+        return latest;
     }
 
     /**

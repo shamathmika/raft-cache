@@ -1,16 +1,18 @@
 #!/bin/bash
-# Start 3-node Raft cluster
+# Start the local 5-node Raft cluster (gRPC on 9001-9005, REST on 8081-8085).
+# Cluster membership comes from config/nodeN.yaml.
 
+cd "$(dirname "$0")/.."
 pkill -f "raft-cache" 2>/dev/null || true
 sleep 2
 
-# Clean up old data to avoid snapshot/log mismatch
+# Fresh start: drop old logs/snapshots
 rm -rf data logs
-mkdir -p logs data/node1 data/node2 data/node3
+mkdir -p logs data
 
-java -jar target/raft-cache-1.0-SNAPSHOT.jar --config config/node1.yaml > logs/node1.log 2>&1 &
-java -jar target/raft-cache-1.0-SNAPSHOT.jar --config config/node2.yaml > logs/node2.log 2>&1 &
-java -jar target/raft-cache-1.0-SNAPSHOT.jar --config config/node3.yaml > logs/node3.log 2>&1 &
+for i in 1 2 3 4 5; do
+  java -jar target/raft-cache-1.0-SNAPSHOT.jar --config config/node$i.yaml > logs/node$i.log 2>&1 &
+done
 
 echo "Cluster starting..."
 sleep 5

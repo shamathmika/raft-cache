@@ -1,5 +1,7 @@
 package com.distributed.cache.raft;
 
+import com.distributed.cache.grpc.EntryType;
+import com.distributed.cache.grpc.RaftEntry;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -93,6 +95,21 @@ public class LogEntry {
         } catch (JsonProcessingException e) {
             throw new RuntimeException("Failed to deserialize LogEntry from JSON: " + json, e);
         }
+    }
+
+    public RaftEntry toProto() {
+        return RaftEntry.newBuilder()
+                .setIndex(index)
+                .setTerm(term)
+                .setType(EntryType.valueOf(type.name()))
+                .setCommand(command == null ? "" : command)
+                .setTimestamp(timestamp)
+                .build();
+    }
+
+    public static LogEntry fromProto(RaftEntry proto) {
+        return new LogEntry(proto.getIndex(), (int) proto.getTerm(), proto.getCommand(),
+                LogEntryType.valueOf(proto.getType().name()), proto.getTimestamp());
     }
 
     @Override

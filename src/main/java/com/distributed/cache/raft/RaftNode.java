@@ -1,114 +1,129 @@
 package com.distributed.cache.raft;
 
-import com.distributed.cache.network.NetworkBase;
-import com.distributed.cache.network.MessageSerializer;
+import com.distributed.cache.grpc.AppendEntriesRequest;
+import com.distributed.cache.grpc.AppendEntriesResponse;
+import com.distributed.cache.grpc.CacheServiceGrpc;
+import com.distributed.cache.grpc.InstallSnapshotRequest;
+import com.distributed.cache.grpc.InstallSnapshotResponse;
+import com.distributed.cache.grpc.RaftServiceGrpc;
+import com.distributed.cache.grpc.RequestVoteRequest;
+import com.distributed.cache.grpc.RequestVoteResponse;
+import com.distributed.cache.network.CacheGrpcService;
+import com.distributed.cache.network.RaftGrpcService;
 import com.distributed.cache.persistence.PersistentState;
-import com.distributed.cache.replication.RaftLog;
-import com.distributed.cache.replication.LeaderReplicator;
 import com.distributed.cache.replication.FollowerReplicator;
+import com.distributed.cache.replication.LeaderReplicator;
+import com.distributed.cache.replication.RaftLog;
 import com.distributed.cache.store.KeyValueStore;
+import io.grpc.ConnectivityState;
+import io.grpc.Grpc;
+import io.grpc.InsecureChannelCredentials;
+import io.grpc.InsecureServerCredentials;
+import io.grpc.ManagedChannel;
+import io.grpc.Server;
+import io.grpc.stub.StreamObserver;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.util.*;
-import java.util.concurrent.*;
+import java.io.IOException;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
 
 /**
- * RaftNode: core Raft state machine for Week 1 (heartbeats + elections).
+ * RaftNode: core Raft state machine (elections, replication, snapshots) with gRPC
+ * as the transport for both inter-node RPCs and the client API.
  *
  * Key behaviors:
- * - Starts NetworkBase server, registers handlers, connects to peers.
- * - Heartbeat timer for leaders.
- * - Election timer for followers/candidates.
+ * - Hosts one gRPC server per node with RaftService and CacheService.
+ * - Election timer for followers/candidates; LeaderReplicator ticks as heartbeat.
+ * - Committed entries are applied in order by a single applier thread.
  *
- * Thread-safety: synchronized on state-changing methods; volatile for shared
- * vars.
+ * Thread-safety: every Raft state transition happens under this object's monitor.
  */
 public class RaftNode {
     private static final Logger logger = LoggerFactory.getLogger(RaftNode.class);
 
-    private static final long HEARTBEAT_INTERVAL_MS = 50;
-    private static final long ELECTION_TIMEOUT_MIN_MS = 150;
-    private static final long ELECTION_TIMEOUT_MAX_MS = 300;
+    static final long HEARTBEAT_INTERVAL_MS = 50;
+    // Overridable so slower environments (e.g. kind) can avoid spurious elections.
+    static final long ELECTION_TIMEOUT_MIN_MS = Long.parseLong(
+            System.getProperty("raft.election.timeout.ms",
+                    System.getenv().getOrDefault("RAFT_ELECTION_TIMEOUT_MS", "150")));
+    static final long ELECTION_TIMEOUT_MAX_MS = 2 * ELECTION_TIMEOUT_MIN_MS;
+    // Must stay below the election timeout: see ReadLease.
+    static final long LEASE_DURATION_MS = ELECTION_TIMEOUT_MIN_MS / 2;
+    private static final long RPC_TIMEOUT_MS = 500;
+    private static final int MAX_MESSAGE_BYTES = 64 * 1024 * 1024;
 
     private final String nodeId;
     private final int port;
-    private final long startTimeMs = System.currentTimeMillis();
 
-    private volatile long currentTerm = 0;
-    private volatile String votedFor = null;
-    private volatile RaftState state;
-    private volatile long commitIndex = 0;
-    private volatile long lastApplied = 0;
+    private volatile long currentTerm;
+    private volatile String votedFor;
+    private volatile RaftState state = RaftState.FOLLOWER;
+    private volatile String leaderId;
 
-    private Map<String, Long> nextIndex = new ConcurrentHashMap<>();
-    private Map<String, Long> matchIndex = new ConcurrentHashMap<>();
-
-    private NetworkBase networkBase;
     private final Map<String, String> peers = new ConcurrentHashMap<>();
+    private final Map<String, ManagedChannel> channels = new ConcurrentHashMap<>();
+    private final Map<String, Long> lastContact = new ConcurrentHashMap<>();
+    private final Map<String, Long> lastBackoffReset = new ConcurrentHashMap<>();
 
-    private ScheduledExecutorService heartbeatScheduler;
-    private ScheduledFuture<?> heartbeatTask;
-    private ScheduledExecutorService electionScheduler;
+    private Server server;
+    private CacheGrpcService cacheService;
+    private volatile boolean running = false;
+
+    private ScheduledExecutorService timer;
+    private ScheduledExecutorService applier;
     private ScheduledFuture<?> electionTask;
 
-    private final Random random = new Random();
-
-    private final Map<String, Boolean> votesReceived = new ConcurrentHashMap<>();
-    private final ReadLease readLease = new ReadLease();
+    private final Set<String> votesReceived = new HashSet<>();
+    private final Set<String> preVotesReceived = new HashSet<>();
+    private long preVoteRound = 0;
+    private final ReadLease readLease = new ReadLease(LEASE_DURATION_MS);
 
     private volatile long lastHeartbeatReceived = 0;
-    private volatile long heartbeatsSent = 0;
     private volatile long heartbeatsReceived = 0;
     private volatile long electionsStarted = 0;
+    private long heartbeatsSentBefore = 0; // rounds from previous leaderships
 
-    // --- Persistent state (term/vote durable storage)
     private final PersistentState persistentState;
-
-    // --- Log replication and state machine components
     private final RaftLog raftLog;
     private final KeyValueStore kvStore;
-    private LeaderReplicator replicator;
     private final FollowerReplicator followerReplicator;
     private final SnapshotManager snapshotManager;
-
-    private ScheduledExecutorService applyEntriesScheduler;
-    private ScheduledFuture<?> applyEntriesTask;
-    private ScheduledExecutorService snapshotScheduler;
-    private ScheduledFuture<?> snapshotTask;
+    private LeaderReplicator replicator;
 
     public RaftNode(String nodeId, int port) {
         this.nodeId = nodeId;
         this.port = port;
-        this.state = RaftState.FOLLOWER;
 
         // Load persistent state from disk
         this.persistentState = new PersistentState(nodeId);
         this.currentTerm = persistentState.getStoredTerm();
         this.votedFor = persistentState.getStoredVotedFor();
 
-        // Initialize log replication and state machine components
+        // Log, state machine, and snapshot (the snapshot restores state and trims the log)
         this.raftLog = new RaftLog(nodeId);
         this.kvStore = new KeyValueStore(nodeId, raftLog);
-        this.followerReplicator = new FollowerReplicator(nodeId, raftLog, kvStore);
-        this.replicator = null; // Will be set when becoming leader
-
-        // Initialize ReadIndexManager for safe reads
-        ReadIndexManager readIndexManager = new ReadIndexManager(this);
-        this.kvStore.setReadIndexManager(readIndexManager);
-        this.kvStore.setRaftNode(this);  // For read lease checking
-
-        // Initialize SnapshotManager and load snapshot if exists
+        this.followerReplicator = new FollowerReplicator(nodeId, raftLog);
+        this.kvStore.setReadIndexManager(new ReadIndexManager(this));
+        this.kvStore.setRaftNode(this);
         this.snapshotManager = new SnapshotManager(nodeId, raftLog, kvStore);
         Snapshot loadedSnapshot = snapshotManager.loadLatestSnapshot();
         if (loadedSnapshot != null) {
             logger.info("Loaded snapshot on startup: lastIndex={}, dataSize={}",
-                       loadedSnapshot.getLastIncludedIndex(), loadedSnapshot.getData().size());
+                    loadedSnapshot.getLastIncludedIndex(), loadedSnapshot.getData().size());
         }
 
-        this.lastHeartbeatReceived = System.currentTimeMillis();
-        logger.info("RaftNode initialized: id={}, port={}, initial_term={}, initial_state={}, votedFor={}",
-                nodeId, port, currentTerm, state, votedFor);
+        logger.info("RaftNode initialized: id={}, port={}, initial_term={}, votedFor={}, lastLogIndex={}",
+                nodeId, port, currentTerm, votedFor, raftLog.getLastIndex());
     }
 
     public void configurePeers(Map<String, String> peerMap) {
@@ -117,537 +132,513 @@ public class RaftNode {
     }
 
     public void addPeer(String peerId, String host, int port) {
-        String address = host + ":" + port;
-        peers.put(peerId, address);
-        logger.info("Added peer: {} at {}", peerId, address);
+        peers.put(peerId, host + ":" + port);
+        logger.info("Added peer: {} at {}:{}", peerId, host, port);
     }
 
-    public void start() throws InterruptedException {
+    public void start() throws IOException {
         logger.info("Starting Raft node: {}", nodeId);
+        createExecutors();
 
-        // 1. Start network listener first
-        networkBase = new NetworkBase(nodeId, port);
-        networkBase.startServer();
+        cacheService = new CacheGrpcService(this);
+        server = Grpc.newServerBuilderForPort(port, InsecureServerCredentials.create())
+                .addService(new RaftGrpcService(this))
+                .addService(cacheService)
+                .maxInboundMessageSize(MAX_MESSAGE_BYTES)
+                .build()
+                .start();
 
-        // 2. Register message handlers
-        networkBase.registerMessageHandler(Message.MessageType.APPEND_ENTRIES, this::handleAppendEntries);
-        networkBase.registerMessageHandler(Message.MessageType.APPEND_ENTRIES_RESPONSE,
-                this::handleAppendEntriesResponse);
-        networkBase.registerMessageHandler(Message.MessageType.REQUEST_VOTE, this::handleRequestVote);
-        networkBase.registerMessageHandler(Message.MessageType.REQUEST_VOTE_RESPONSE, this::handleRequestVoteResponse);
-
-        // 3. Give servers a small head start so all ports are bound
-        Thread.sleep(200);
-
-        // 4. Try connecting to peers with a bounded retry loop
         for (Map.Entry<String, String> peer : peers.entrySet()) {
-            String peerId = peer.getKey();
-            String[] parts = peer.getValue().split(":");
-            String host = parts[0];
-            int peerPort = Integer.parseInt(parts[1]);
+            channels.put(peer.getKey(), Grpc.newChannelBuilder(peer.getValue(), InsecureChannelCredentials.create())
+                    .maxInboundMessageSize(MAX_MESSAGE_BYTES)
+                    .build());
+        }
 
-            int attempts = 0;
-            while (attempts < 5) {
-                networkBase.connectToPeer(peerId, host, peerPort);
-                Thread.sleep(250);
-                if (networkBase.isConnectedToPeer(peerId))
-                    break;
-                attempts++;
+        running = true;
+        lastHeartbeatReceived = System.currentTimeMillis();
+        applier.scheduleWithFixedDelay(this::applyCommitted, 50, 50, TimeUnit.MILLISECONDS);
+        applier.scheduleWithFixedDelay(() -> {
+            try {
+                takeSnapshotIfLogLarge();
+            } catch (Exception e) {
+                logger.error("Error during periodic snapshot check", e);
             }
+        }, 10, 10, TimeUnit.SECONDS);
+
+        synchronized (this) {
+            resetElectionTimer();
         }
+        logger.info("Node {} started gRPC server on port {}. State={}, Term={}", nodeId, port, state, currentTerm);
+    }
 
-        // 5. Wait until expected peers show up or timeout
-        long deadline = System.currentTimeMillis() + 5000;
-        while (System.currentTimeMillis() < deadline) {
-            if (networkBase.getActivePeerCount() == peers.size())
-                break;
-            Thread.sleep(100);
-        }
+    private void createExecutors() {
+        timer = Executors.newScheduledThreadPool(1, r -> daemon(r, "RaftTimer-" + nodeId));
+        applier = Executors.newScheduledThreadPool(1, r -> daemon(r, "ApplyEntries-" + nodeId));
+    }
 
-        logger.info("Node {} connected to {} peers", nodeId, networkBase.getActivePeerCount());
-
-        // 6. Initialize scheduler threads
-        heartbeatScheduler = Executors.newSingleThreadScheduledExecutor(r -> new Thread(r, "HeartbeatTimer-" + nodeId));
-        electionScheduler = Executors.newSingleThreadScheduledExecutor(r -> new Thread(r, "ElectionTimer-" + nodeId));
-        applyEntriesScheduler = Executors.newSingleThreadScheduledExecutor(r -> new Thread(r, "ApplyEntries-" + nodeId));
-        snapshotScheduler = Executors.newSingleThreadScheduledExecutor(r -> new Thread(r, "Snapshot-" + nodeId));
-
-        // 7. Start periodic task to apply committed entries
-        applyEntriesTask = applyEntriesScheduler.scheduleAtFixedRate(
-                this::applyCommittedEntries,
-                100,
-                100,
-                TimeUnit.MILLISECONDS
-        );
-
-        // 8. Start periodic snapshot check (every 10 seconds)
-        snapshotTask = snapshotScheduler.scheduleAtFixedRate(
-                () -> {
-                    try {
-                        snapshotManager.setCurrentTerm((int) currentTerm);
-                        snapshotManager.checkAndCreateSnapshot();
-                    } catch (Exception e) {
-                        logger.error("Error during periodic snapshot check", e);
-                    }
-                },
-                10,
-                10,
-                TimeUnit.SECONDS
-        );
-
-        // 9. Start as follower with a normal randomized election timeout
-        resetElectionTimer(); // FIX: was resetElectionTimer(ELECTION_TIMEOUT_MAX_MS * 3L);
-        logger.info("Node {} started successfully. State={}, Term={}", nodeId, state, currentTerm);
+    private static Thread daemon(Runnable r, String name) {
+        Thread t = new Thread(r, name);
+        t.setDaemon(true);
+        return t;
     }
 
     public void shutdown() {
         logger.info("Shutting down Raft node: {}", nodeId);
-
-        stopHeartbeatTimer();
-        stopElectionTimer();
-
-        if (applyEntriesTask != null && !applyEntriesTask.isCancelled()) {
-            applyEntriesTask.cancel(false);
+        synchronized (this) {
+            running = false;
+            stopElectionTimer();
+            if (replicator != null) {
+                replicator.stopReplication();
+            }
         }
-
-        if (snapshotTask != null && !snapshotTask.isCancelled()) {
-            snapshotTask.cancel(false);
+        // Stop accepting calls, fail requests still waiting on a commit (clients see
+        // UNAVAILABLE and retry elsewhere), then let in-flight handlers finish.
+        if (server != null) {
+            server.shutdown();
         }
-
-        if (replicator != null) {
-            replicator.stopReplication();
+        kvStore.shutdown();
+        if (timer != null) {
+            timer.shutdownNow();
         }
-
-        if (heartbeatScheduler != null)
-            heartbeatScheduler.shutdown();
-        if (electionScheduler != null)
-            electionScheduler.shutdown();
-        if (applyEntriesScheduler != null)
-            applyEntriesScheduler.shutdown();
-        if (snapshotScheduler != null)
-            snapshotScheduler.shutdown();
-
-        if (networkBase != null)
-            networkBase.shutdown();
-
-        if (raftLog != null)
-            raftLog.close();
-
-        if (kvStore != null)
-            kvStore.shutdown();
-
+        if (applier != null) {
+            applier.shutdownNow();
+        }
+        try {
+            if (server != null && !server.awaitTermination(1, TimeUnit.SECONDS)) {
+                server.shutdownNow();
+            }
+            if (applier != null) {
+                applier.awaitTermination(2, TimeUnit.SECONDS);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        channels.values().forEach(ManagedChannel::shutdownNow);
+        raftLog.close();
         logger.info("Node {} shutdown complete", nodeId);
     }
 
-    private void startHeartbeatTimer() {
-        stopHeartbeatTimer();
-        logger.info("Starting heartbeat timer for leader {}", nodeId);
-        heartbeatTask = heartbeatScheduler.scheduleAtFixedRate(
-                this::sendHeartbeats,
-                HEARTBEAT_INTERVAL_MS, // delay first tick to avoid an extra send in the 500 ms window
-                HEARTBEAT_INTERVAL_MS,
-                TimeUnit.MILLISECONDS);
-    }
+    // ------------------------------------------------------------------
+    // Timers and elections
+    // ------------------------------------------------------------------
 
-    private void stopHeartbeatTimer() {
-        if (heartbeatTask != null && !heartbeatTask.isCancelled()) {
-            heartbeatTask.cancel(false);
-            logger.debug("Stopped heartbeat timer for {}", nodeId);
-        }
-    }
-
-    private void sendHeartbeats() {
-        if (state != RaftState.LEADER) {
-            logger.warn("Non-leader {} tried to send heartbeats. State={}", nodeId, state);
+    private void resetElectionTimer() {
+        stopElectionTimer();
+        if (timer == null || timer.isShutdown()) {
             return;
         }
-        Message heartbeat = MessageSerializer.createHeartbeat(nodeId, currentTerm, commitIndex);
-        networkBase.broadcastMessage(heartbeat);
-        heartbeatsSent++;
-        logger.debug("Leader {} sent heartbeat #{} to {} peers (term={})", nodeId, heartbeatsSent, peers.size(),
-                currentTerm);
-    }
-
-    private synchronized void resetElectionTimer() {
-        stopElectionTimer();
-        long timeout = ELECTION_TIMEOUT_MIN_MS
-                + random.nextInt((int) (ELECTION_TIMEOUT_MAX_MS - ELECTION_TIMEOUT_MIN_MS));
-        logger.trace("Resetting election timer for {} with timeout {}ms", nodeId, timeout);
-        electionTask = electionScheduler.schedule(this::onElectionTimeout, timeout, TimeUnit.MILLISECONDS);
-    }
-
-    private synchronized void resetElectionTimer(long initialDelayMs) {
-        stopElectionTimer();
-        long timeout = ELECTION_TIMEOUT_MIN_MS
-                + random.nextInt((int) (ELECTION_TIMEOUT_MAX_MS - ELECTION_TIMEOUT_MIN_MS));
-        long delay = Math.max(timeout, initialDelayMs);
-        logger.trace("Resetting election timer for {} with custom delay {}ms (base timeout {}ms)", nodeId, delay,
-                timeout);
-        electionTask = electionScheduler.schedule(this::onElectionTimeout, delay, TimeUnit.MILLISECONDS);
+        long timeout = ThreadLocalRandom.current().nextLong(ELECTION_TIMEOUT_MIN_MS, ELECTION_TIMEOUT_MAX_MS);
+        electionTask = timer.schedule(this::onElectionTimeout, timeout, TimeUnit.MILLISECONDS);
     }
 
     private void stopElectionTimer() {
-        if (electionTask != null && !electionTask.isCancelled()) {
+        if (electionTask != null) {
             electionTask.cancel(false);
-            logger.trace("Stopped election timer for {}", nodeId);
         }
     }
 
-    private void onElectionTimeout() {
-        logger.warn("Election timeout fired for {} (no heartbeat received). State={}, Term={}", nodeId, state,
-                currentTerm);
-        long timeSinceLastHeartbeat = System.currentTimeMillis() - lastHeartbeatReceived;
-        logger.warn("Time since last heartbeat: {}ms", timeSinceLastHeartbeat);
-
-        // FIX: remove startup grace guard so Test 2 can observe elections within ~500
-        // ms
-        // long uptime = System.currentTimeMillis() - this.startTimeMs;
-        // if (uptime < 5000) {
-        // logger.warn("Delaying election for {} (startup grace period, uptime={}ms)",
-        // nodeId, uptime);
-        // resetElectionTimer();
-        // return;
-        // }
-
-        if (!hasQuorumConnectivity()) {
-            logger.warn("Delaying election for {}: only {} of {} peers connected (need quorum).",
-                    nodeId,
-                    (networkBase != null ? networkBase.getActivePeerCount() : 0),
-                    peers.size());
-            resetElectionTimer();
+    private synchronized void onElectionTimeout() {
+        if (!running || state == RaftState.LEADER) {
             return;
         }
+        logger.info("Node {} election timeout ({}ms since last heartbeat), starting pre-vote",
+                nodeId, System.currentTimeMillis() - lastHeartbeatReceived);
+        startPreVote();
+    }
 
-        if (state == RaftState.FOLLOWER || state == RaftState.CANDIDATE) {
-            logger.info("Node {} detected leader failure, starting election", nodeId);
+    /**
+     * Ask peers whether they would vote for us at currentTerm + 1 before actually
+     * bumping the term. Only a majority of "yes" starts a real election.
+     */
+    private synchronized void startPreVote() {
+        preVoteRound++;
+        preVotesReceived.clear();
+        preVotesReceived.add(nodeId);
+        resetElectionTimer(); // retry later if the pre-vote fails
+        if (preVotesReceived.size() >= getMajority()) {
+            startElection();
+            return;
+        }
+        RequestVoteRequest request = RequestVoteRequest.newBuilder()
+                .setTerm(currentTerm + 1)
+                .setCandidateId(nodeId)
+                .setLastLogIndex(raftLog.getLastIndex())
+                .setLastLogTerm(raftLog.getLastTerm())
+                .setPreVote(true)
+                .build();
+        long round = preVoteRound;
+        for (String peerId : peers.keySet()) {
+            raftStub(peerId).requestVote(request, voteObserver(peerId, r -> handlePreVoteResponse(round, r)));
+        }
+    }
+
+    private synchronized void handlePreVoteResponse(long round, RequestVoteResponse response) {
+        if (response.getTerm() > currentTerm) {
+            stepDown(response.getTerm());
+            return;
+        }
+        if (round != preVoteRound || state == RaftState.LEADER || !response.getVoteGranted()) {
+            return;
+        }
+        preVotesReceived.add(response.getVoterId());
+        if (preVotesReceived.size() >= getMajority()) {
+            preVoteRound++; // start at most one election per round
             startElection();
         }
     }
 
-    private boolean hasQuorumConnectivity() {
-        if (peers.isEmpty() || networkBase == null)
-            return true;
-        int total = getTotalNodes();
-        int majority = (total / 2) + 1;
-        int peersNeeded = majority - 1;
-        int activePeers = networkBase.getActivePeerCount();
-        return activePeers >= peersNeeded;
+    private StreamObserver<RequestVoteResponse> voteObserver(String peerId,
+            java.util.function.Consumer<RequestVoteResponse> handler) {
+        return new StreamObserver<>() {
+            @Override
+            public void onNext(RequestVoteResponse response) {
+                recordContact(peerId);
+                handler.accept(response);
+            }
+
+            @Override
+            public void onError(Throwable t) {
+                onPeerUnreachable(peerId, t);
+            }
+
+            @Override
+            public void onCompleted() {
+            }
+        };
     }
 
     private synchronized void startElection() {
         currentTerm++;
-        persistentState.saveTerm(currentTerm); // persist term
-        electionsStarted++;
-        becomeCandidate();
         votedFor = nodeId;
-        persistentState.saveVotedFor(votedFor);
+        persistentState.saveState(currentTerm, votedFor);
+        state = RaftState.CANDIDATE;
+        leaderId = null;
+        electionsStarted++;
         votesReceived.clear();
-        votesReceived.put(nodeId, true);
+        votesReceived.add(nodeId);
         logger.info("Node {} started election for term {} (election #{})", nodeId, currentTerm, electionsStarted);
 
         resetElectionTimer();
-        sendRequestVoteToAll();
-        checkElectionResult();
-    }
-
-    private void sendRequestVoteToAll() {
-        for (String peerId : peers.keySet())
-            sendRequestVote(peerId);
-    }
-
-    private void sendRequestVote(String targetNodeId) {
-        Message requestVote = new Message(Message.MessageType.REQUEST_VOTE, currentTerm, nodeId);
-        requestVote.setCandidateId(nodeId);
-        requestVote.setLastLogIndex(0);
-        requestVote.setLastLogTerm(0);
-
-        logger.debug("Node {} sending RequestVote to {} for term {}", nodeId, targetNodeId, currentTerm);
-        if (networkBase != null)
-            networkBase.sendMessage(targetNodeId, requestVote);
-        else
-            logger.warn("Node {} cannot send RequestVote - network not ready", nodeId);
-    }
-
-    private synchronized void handleRequestVote(Message request) {
-        long requestTerm = request.getTerm();
-        String candidateId = request.getCandidateId();
-
-        updateTerm(requestTerm);
-
-        logger.debug("Node {} received RequestVote from {} for term {} (current term: {})", nodeId, candidateId,
-                requestTerm, currentTerm);
-
-        Message response = new Message(Message.MessageType.REQUEST_VOTE_RESPONSE, currentTerm, nodeId);
-        response.setSuccess(false);
-
-        if (requestTerm == currentTerm) {
-            if (votedFor == null || votedFor.equals(candidateId)) {
-                response.setSuccess(true);
-                votedFor = candidateId;
-                persistentState.saveVotedFor(votedFor);
-                resetElectionTimer();
-                logger.info("Node {} GRANTED vote to {} for term {}", nodeId, candidateId, requestTerm);
-            } else {
-                logger.info("Node {} DENIED vote to {} (already voted for {})", nodeId, candidateId, votedFor);
-            }
-        } else if (requestTerm < currentTerm) {
-            logger.info("Node {} DENIED vote to {} (stale term {} < {})", nodeId, candidateId, requestTerm,
-                    currentTerm);
-        }
-
-        networkBase.sendMessage(request.getSenderId(), response);
-    }
-
-    private synchronized void handleRequestVoteResponse(Message response) {
-        updateTerm(response.getTerm());
-        String fromNodeId = response.getSenderId();
-        long responseTerm = response.getTerm();
-        boolean voteGranted = response.isSuccess();
-
-        logger.debug("Node {} received vote response from {}: term={}, granted={}", nodeId, fromNodeId, responseTerm,
-                voteGranted);
-
-        if (state != RaftState.CANDIDATE)
-            return;
-
-        if (responseTerm > currentTerm) {
-            stepDown(responseTerm);
+        if (votesReceived.size() >= getMajority()) {
+            becomeLeader();
             return;
         }
 
-        if (voteGranted && responseTerm == currentTerm) {
-            votesReceived.put(fromNodeId, true);
-            logger.info("Node {} received vote from {}. Total: {}/{}", nodeId, fromNodeId, votesReceived.size(),
-                    getMajority());
-            checkElectionResult();
+        RequestVoteRequest request = RequestVoteRequest.newBuilder()
+                .setTerm(currentTerm)
+                .setCandidateId(nodeId)
+                .setLastLogIndex(raftLog.getLastIndex())
+                .setLastLogTerm(raftLog.getLastTerm())
+                .build();
+        long electionTerm = currentTerm;
+        for (String peerId : peers.keySet()) {
+            raftStub(peerId).requestVote(request, voteObserver(peerId, r -> handleRequestVoteResponse(electionTerm, r)));
         }
     }
 
-    private synchronized void checkElectionResult() {
-        if (state != RaftState.CANDIDATE)
+    private synchronized void handleRequestVoteResponse(long electionTerm, RequestVoteResponse response) {
+        if (response.getTerm() > currentTerm) {
+            stepDown(response.getTerm());
             return;
-        int votes = votesReceived.size();
-        int majority = getMajority();
-        if (votes >= majority) {
-            logger.info("Node {} WON election with {}/{} votes!", nodeId, votes, getTotalNodes());
+        }
+        if (state != RaftState.CANDIDATE || currentTerm != electionTerm || !response.getVoteGranted()) {
+            return;
+        }
+        votesReceived.add(response.getVoterId());
+        logger.info("Node {} received vote from {}. Total: {}/{}", nodeId, response.getVoterId(),
+                votesReceived.size(), getMajority());
+        if (votesReceived.size() >= getMajority()) {
+            logger.info("Node {} WON election with {}/{} votes!", nodeId, votesReceived.size(), getTotalNodes());
             becomeLeader();
         }
     }
 
+    /**
+     * RequestVote RPC handler (Raft §5.2, §5.4.1).
+     */
+    public synchronized RequestVoteResponse handleRequestVote(RequestVoteRequest request) {
+        String candidateId = request.getCandidateId();
+        recordContact(candidateId);
+        boolean logOk = raftLog.isUpToDate(request.getLastLogIndex(), (int) request.getLastLogTerm());
+
+        if (request.getPreVote()) {
+            // Grant only if we would really vote: their term is ahead, their log is
+            // current, and we have no live leader. Nothing about our state changes.
+            boolean heardFromLeader = state == RaftState.LEADER || (leaderId != null
+                    && System.currentTimeMillis() - lastHeartbeatReceived < ELECTION_TIMEOUT_MIN_MS);
+            boolean grant = request.getTerm() > currentTerm && logOk && !heardFromLeader;
+            logger.debug("Node {} pre-vote for {} at term {}: {}", nodeId, candidateId, request.getTerm(), grant);
+            return voteResponse(grant);
+        }
+
+        // Leader stickiness (Raft thesis §4.2.3): while we hear from a live leader, ignore
+        // candidates entirely. This is also what makes the leader's read lease safe.
+        boolean leaderAlive = state == RaftState.FOLLOWER && leaderId != null
+                && System.currentTimeMillis() - lastHeartbeatReceived < ELECTION_TIMEOUT_MIN_MS;
+        if (leaderAlive && request.getTerm() > currentTerm) {
+            logger.info("Node {} ignoring RequestVote from {} (term {}): leader {} is alive",
+                    nodeId, candidateId, request.getTerm(), leaderId);
+            return voteResponse(false);
+        }
+
+        if (request.getTerm() > currentTerm) {
+            stepDown(request.getTerm());
+        }
+
+        boolean grant = request.getTerm() == currentTerm
+                && (votedFor == null || votedFor.equals(candidateId))
+                && logOk;
+        if (grant) {
+            votedFor = candidateId;
+            persistentState.saveVotedFor(votedFor);
+            resetElectionTimer();
+            logger.info("Node {} GRANTED vote to {} for term {}", nodeId, candidateId, currentTerm);
+        } else {
+            logger.info("Node {} DENIED vote to {} for term {} (votedFor={}, logUpToDate={})",
+                    nodeId, candidateId, request.getTerm(), votedFor, logOk);
+        }
+        return voteResponse(grant);
+    }
+
+    private RequestVoteResponse voteResponse(boolean granted) {
+        return RequestVoteResponse.newBuilder()
+                .setTerm(currentTerm).setVoteGranted(granted).setVoterId(nodeId).build();
+    }
+
+    /**
+     * AppendEntries RPC handler (Raft §5.3).
+     */
+    public synchronized AppendEntriesResponse handleAppendEntries(AppendEntriesRequest request) {
+        recordContact(request.getLeaderId());
+        AppendEntriesResponse.Builder response = AppendEntriesResponse.newBuilder().setFollowerId(nodeId);
+
+        if (request.getTerm() < currentTerm) {
+            logger.debug("Rejecting AppendEntries from {} - stale term ({} < {})", request.getLeaderId(),
+                    request.getTerm(), currentTerm);
+            return response.setTerm(currentTerm).setSuccess(false).setLastLogIndex(raftLog.getLastIndex()).build();
+        }
+
+        acceptLeader(request.getTerm(), request.getLeaderId());
+
+        FollowerReplicator.Result result = followerReplicator.handleAppendEntries(request);
+        if (raftLog.getCommitIndex() > raftLog.getLastApplied()) {
+            signalApply();
+        }
+        return response.setTerm(currentTerm)
+                .setSuccess(result.success())
+                .setMatchIndex(result.matchIndex())
+                .setLastLogIndex(raftLog.getLastIndex())
+                .build();
+    }
+
+    /**
+     * InstallSnapshot RPC handler (Raft §7).
+     */
+    public synchronized InstallSnapshotResponse handleInstallSnapshot(InstallSnapshotRequest request) {
+        recordContact(request.getLeaderId());
+        if (request.getTerm() >= currentTerm) {
+            acceptLeader(request.getTerm(), request.getLeaderId());
+            if (request.getSnapshot().getLastIncludedIndex() > raftLog.getLastApplied()) {
+                snapshotManager.installSnapshot(Snapshot.fromProto(request.getSnapshot()));
+            }
+        }
+        return InstallSnapshotResponse.newBuilder().setTerm(currentTerm).setFollowerId(nodeId).build();
+    }
+
+    // Caller holds the monitor; request.term >= currentTerm.
+    private void acceptLeader(long term, String newLeaderId) {
+        if (term > currentTerm || state != RaftState.FOLLOWER) {
+            stepDown(term);
+        }
+        if (!newLeaderId.equals(leaderId)) {
+            logger.info("Node {} recognizes {} as leader for term {}", nodeId, newLeaderId, term);
+        }
+        leaderId = newLeaderId;
+        lastHeartbeatReceived = System.currentTimeMillis();
+        heartbeatsReceived++;
+        resetElectionTimer();
+    }
+
+    // ------------------------------------------------------------------
+    // Role transitions
+    // ------------------------------------------------------------------
+
+    public synchronized void becomeLeader() {
+        if (state == RaftState.LEADER) {
+            return;
+        }
+        logger.info("Node {} transitioning to LEADER (term={})", nodeId, currentTerm);
+        state = RaftState.LEADER;
+        leaderId = nodeId;
+        stopElectionTimer();
+        if (timer == null) {
+            createExecutors();
+        }
+
+        // Append NO_OP entry to commit entries from previous terms
+        long noOpIndex = raftLog.getLastIndex() + 1;
+        raftLog.append(new LogEntry(noOpIndex, (int) currentTerm, "", LogEntryType.NO_OP));
+
+        replicator = new LeaderReplicator(this, currentTerm, raftLog, noOpIndex);
+        replicator.startReplication(timer, HEARTBEAT_INTERVAL_MS);
+        replicator.kick();
+        logger.info("Node {} is now LEADER - heartbeats every {}ms", nodeId, HEARTBEAT_INTERVAL_MS);
+    }
+
+    /**
+     * Revert to follower, adopting newTerm if it is higher (also used by leaders and
+     * candidates that discover a higher term).
+     */
+    public synchronized void stepDown(long newTerm) {
+        if (newTerm > currentTerm) {
+            logger.info("Node {} updating term from {} -> {}", nodeId, currentTerm, newTerm);
+            currentTerm = newTerm;
+            votedFor = null;
+            leaderId = null;
+            persistentState.saveState(currentTerm, votedFor);
+        }
+        if (state == RaftState.LEADER) {
+            logger.warn("Node {} stepping down from leader (term={})", nodeId, currentTerm);
+            heartbeatsSentBefore += replicator.getHeartbeatRounds();
+            replicator.stopReplication();
+            replicator = null;
+            readLease.invalidate();
+        }
+        state = RaftState.FOLLOWER;
+        resetElectionTimer();
+    }
+
+    public synchronized void becomeFollower() {
+        stepDown(currentTerm);
+    }
+
+    // ------------------------------------------------------------------
+    // Client-facing operations
+    // ------------------------------------------------------------------
+
+    /**
+     * Append a client command to the log (leader only) and start replicating it.
+     *
+     * @throws NotLeaderException if this node is not the leader
+     */
+    public synchronized LogEntry appendCommand(String command) {
+        if (state != RaftState.LEADER || replicator == null) {
+            throw new NotLeaderException("Not leader", leaderId);
+        }
+        LogEntry entry = new LogEntry(raftLog.getLastIndex() + 1, (int) currentTerm, command, LogEntryType.COMMAND);
+        raftLog.append(entry);
+        replicator.kick();
+        return entry;
+    }
+
+    /**
+     * Confirm with a quorum that this node is still leader (ReadIndex).
+     */
+    public CompletableFuture<Boolean> sendHeartbeatAndConfirmLeadership() {
+        synchronized (this) {
+            if (state != RaftState.LEADER || replicator == null || !replicator.isReadReady()) {
+                return CompletableFuture.completedFuture(false);
+            }
+            return replicator.confirmLeadership();
+        }
+    }
+
+    /**
+     * Snapshot + compact under the node monitor, so compaction never interleaves with
+     * AppendEntries handling or replication reading the log.
+     */
+    public synchronized Snapshot takeSnapshot() {
+        return snapshotManager.createSnapshot();
+    }
+
+    private synchronized void takeSnapshotIfLogLarge() {
+        snapshotManager.checkAndCreateSnapshot();
+    }
+
+    // ------------------------------------------------------------------
+    // Hooks used by LeaderReplicator / services
+    // ------------------------------------------------------------------
+
+    public void signalApply() {
+        ScheduledExecutorService a = applier;
+        if (a != null && !a.isShutdown()) {
+            try {
+                a.execute(this::applyCommitted);
+            } catch (java.util.concurrent.RejectedExecutionException ignored) {
+                // shutting down
+            }
+        }
+    }
+
+    private void applyCommitted() {
+        try {
+            kvStore.applyCommitted();
+        } catch (Exception e) {
+            logger.error("Error applying committed entries", e);
+        }
+    }
+
+    public void renewLease(long sentAtMillis) {
+        readLease.renewLease(sentAtMillis);
+    }
+
+    public void recordContact(String peerId) {
+        if (peerId != null && peers.containsKey(peerId)) {
+            lastContact.put(peerId, System.currentTimeMillis());
+        }
+    }
+
+    /**
+     * A peer RPC failed. gRPC backs off reconnects exponentially (up to minutes); a
+     * Raft peer that restarts should be retried promptly, so reset the backoff at most
+     * once a second per peer.
+     */
+    public void onPeerUnreachable(String peerId, Throwable t) {
+        logger.debug("RPC to {} failed: {}", peerId, t.getMessage());
+        ManagedChannel channel = channels.get(peerId);
+        long now = System.currentTimeMillis();
+        if (channel != null && channel.getState(false) == ConnectivityState.TRANSIENT_FAILURE
+                && now - lastBackoffReset.getOrDefault(peerId, 0L) > 1000) {
+            lastBackoffReset.put(peerId, now);
+            channel.resetConnectBackoff();
+        }
+    }
+
+    public RaftServiceGrpc.RaftServiceStub raftStub(String peerId) {
+        return RaftServiceGrpc.newStub(channels.get(peerId)).withDeadlineAfter(RPC_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+    }
+
+    /**
+     * Client stub to the current leader, or null if this node is leader / leader unknown.
+     */
+    public CacheServiceGrpc.CacheServiceBlockingStub leaderStub() {
+        String leader = leaderId;
+        if (leader == null || leader.equals(nodeId) || !channels.containsKey(leader)) {
+            return null;
+        }
+        return CacheServiceGrpc.newBlockingStub(channels.get(leader));
+    }
+
+    public Set<String> getPeerIds() {
+        return peers.keySet();
+    }
+
+    // ------------------------------------------------------------------
+    // Getters for services, tests and instrumentation
+    // ------------------------------------------------------------------
+
     private int getMajority() {
-        int totalNodes = getTotalNodes();
-        return (totalNodes / 2) + 1;
+        return getTotalNodes() / 2 + 1;
     }
 
     private int getTotalNodes() {
         return peers.size() + 1;
     }
 
-    private synchronized void handleAppendEntries(Message message) {
-        updateTerm(message.getTerm());
-        logger.debug("Node {} received AppendEntries from {} (term={}, our_term={}, entries={})",
-                nodeId, message.getLeaderId(), message.getTerm(), currentTerm, message.getEntries().size());
-
-        heartbeatsReceived++;
-        lastHeartbeatReceived = System.currentTimeMillis();
-
-        boolean success = true;
-        long matchIndex = 0;
-        String responseReason = "accepted";
-
-        if (message.getTerm() < currentTerm) {
-            success = false;
-            responseReason = "stale term";
-            logger.debug("Rejecting AppendEntries from {} - stale term ({} < {})", message.getLeaderId(),
-                    message.getTerm(), currentTerm);
-        } else {
-            if (message.getTerm() > currentTerm) {
-                stepDown(message.getTerm());
-            }
-            resetElectionTimer();
-            if (state == RaftState.CANDIDATE) {
-                logger.info("Candidate {} stepping down - received heartbeat from leader {}", nodeId,
-                        message.getLeaderId());
-                becomeFollower();
-            }
-
-            // Process log entries using FollowerReplicator
-            if (!message.getEntries().isEmpty() || message.getPrevLogIndex() > 0) {
-                // Convert Message to AppendEntriesRequest
-                com.distributed.cache.replication.AppendEntriesRequest request =
-                    new com.distributed.cache.replication.AppendEntriesRequest(
-                        (int) message.getTerm(),
-                        message.getLeaderId(),
-                        message.getPrevLogIndex(),
-                        (int) message.getPrevLogTerm(),
-                        message.getEntries(),
-                        message.getLeaderCommit()
-                    );
-
-                // Let FollowerReplicator handle it
-                com.distributed.cache.replication.AppendEntriesResponse followerResponse =
-                    followerReplicator.handleAppendEntries(request);
-
-                success = followerResponse.isSuccess();
-                matchIndex = followerResponse.getMatchIndex();
-                responseReason = success ? "log replicated" : "log inconsistency";
-            } else {
-                // Just a heartbeat, update commitIndex if needed
-                if (message.getLeaderCommit() > commitIndex) {
-                    long oldCommitIndex = commitIndex;
-                    commitIndex = message.getLeaderCommit();
-                    raftLog.setCommitIndex(commitIndex);
-                    logger.debug("Updated commitIndex from {} to {}", oldCommitIndex, commitIndex);
-                }
-                matchIndex = raftLog.getLastIndex();
-            }
-        }
-
-        // Send response with matchIndex
-        Message response = MessageSerializer.createHeartbeatResponse(nodeId, currentTerm, success);
-        response.setMatchIndex(matchIndex);
-        networkBase.sendMessage(message.getSenderId(), response);
-
-        logger.trace("Node {} responded to AppendEntries from {} with success={}, matchIndex={} ({})",
-                nodeId, message.getLeaderId(), success, matchIndex, responseReason);
+    public int getClusterSize() {
+        return getTotalNodes();
     }
 
-    private synchronized void handleAppendEntriesResponse(Message message) {
-        updateTerm(message.getTerm());
-        if (state != RaftState.LEADER)
-            return;
-
-        logger.trace("Leader {} received AppendEntries response from {} (success={}, matchIndex={}, term={})",
-                nodeId, message.getSenderId(), message.isSuccess(), message.getMatchIndex(), message.getTerm());
-
-        if (message.getTerm() > currentTerm) {
-            stepDown(message.getTerm());
-            return;
-        }
-
-        // Pass response to LeaderReplicator for processing
-        if (replicator != null) {
-            com.distributed.cache.replication.AppendEntriesResponse response =
-                new com.distributed.cache.replication.AppendEntriesResponse(
-                    (int) message.getTerm(),
-                    message.isSuccess(),
-                    message.getMatchIndex(),
-                    message.getSenderId()
-                );
-            replicator.handleAppendEntriesResponse(response);
-        }
-    }
-
-    private synchronized void becomeFollower() {
-        if (state == RaftState.FOLLOWER)
-            return;
-        logger.info("Node {} transitioning to FOLLOWER (term={})", nodeId, currentTerm);
-        RaftState oldState = state;
-        state = RaftState.FOLLOWER;
-        if (oldState == RaftState.LEADER) {
-            stopHeartbeatTimer();
-            if (replicator != null) {
-                replicator.stopReplication();
-                replicator = null;
-            }
-            kvStore.setReplicator(null);
-            readLease.invalidate();  // Invalidate lease when transitioning from leader
-        }
-        resetElectionTimer();
-    }
-
-    public synchronized void becomeLeader() {
-        if (state == RaftState.LEADER)
-            return;
-        logger.info("Node {} transitioning to LEADER (term={})", nodeId, currentTerm);
-        state = RaftState.LEADER;
-        persistentState.saveState(currentTerm, votedFor);
-        stopElectionTimer();
-
-        // Update kvStore with current term
-        kvStore.setCurrentTerm((int) currentTerm);
-
-        // Initialize nextIndex and matchIndex for all followers
-        for (String peerId : peers.keySet()) {
-            nextIndex.put(peerId, raftLog.getLastIndex() + 1);
-            matchIndex.put(peerId, 0L);
-        }
-
-        // Append NO_OP entry to commit entries from previous terms
-        long nextIndex = raftLog.getLastIndex() + 1;
-        LogEntry noOpEntry = new LogEntry(nextIndex, (int) currentTerm, "", LogEntryType.NO_OP);
-        raftLog.append(noOpEntry);
-        logger.info("Leader appended NO_OP entry at index {}", nextIndex);
-
-        // Initialize and start replicator
-        replicator = new LeaderReplicator(nodeId, (int) currentTerm, raftLog, networkBase, peers);
-        kvStore.setReplicator(replicator);
-
-        // Set up lease renewal callback
-        replicator.setLeaseRenewalCallback(() -> {
-            readLease.renewLease();
-        });
-
-        replicator.startReplication();
-
-        startHeartbeatTimer();
-        logger.info("Node {} is now LEADER - sending heartbeats every {}ms", nodeId, HEARTBEAT_INTERVAL_MS);
-    }
-
-    private synchronized void becomeCandidate() {
-        if (state == RaftState.CANDIDATE)
-            return;
-        logger.info("Node {} transitioning to CANDIDATE (term={})", nodeId, currentTerm);
-        state = RaftState.CANDIDATE;
-        resetElectionTimer();
-    }
-
-    /** Update term if newTerm > currentTerm */
-    private synchronized void updateTerm(long newTerm) {
-        if (newTerm > currentTerm) {
-            logger.info("Node {} updating term from {} → {}", nodeId, currentTerm, newTerm);
-            currentTerm = newTerm;
-            votedFor = null;
-            state = RaftState.FOLLOWER;
-            stopHeartbeatTimer();
-            persistentState.saveState(currentTerm, votedFor);
-            kvStore.setCurrentTerm((int) currentTerm);
-            resetElectionTimer();
-        }
-    }
-
-    /** Step down (used by leaders/candidates when discovering a higher term) */
-    private synchronized void stepDown(long newTerm) {
-        if (newTerm > currentTerm) {
-            logger.warn("Node {} stepping down due to higher term {} (ours={})",
-                    nodeId, newTerm, currentTerm);
-            currentTerm = newTerm;
-        }
-        RaftState oldState = state;
-        state = RaftState.FOLLOWER;
-        votedFor = null;
-        stopHeartbeatTimer();
-        if (oldState == RaftState.LEADER && replicator != null) {
-            replicator.stopReplication();
-            replicator = null;
-            kvStore.setReplicator(null);
-            readLease.invalidate();  // Invalidate lease when stepping down from leader
-        }
-        persistentState.saveState(currentTerm, votedFor);
-        resetElectionTimer();
-    }
-
-    /**
-     * Periodically apply committed entries to the state machine
-     */
-    private void applyCommittedEntries() {
-        // Apply committed entries regardless of state - leaders need this too
-        // especially after becoming leader to catch up on any missed entries
-        followerReplicator.updateState((int) currentTerm, state);
-        followerReplicator.applyCommittedEntries();
-    }
-
-    // Getters for tests and instrumentation
     public String getNodeId() {
         return nodeId;
     }
@@ -658,6 +649,14 @@ public class RaftNode {
 
     public RaftLog getRaftLog() {
         return raftLog;
+    }
+
+    public SnapshotManager getSnapshotManager() {
+        return snapshotManager;
+    }
+
+    public CacheGrpcService getCacheService() {
+        return cacheService;
     }
 
     public int getPort() {
@@ -676,12 +675,12 @@ public class RaftNode {
         return raftLog.getCommitIndex();
     }
 
-    public NetworkBase getNetworkBase() {
-        return networkBase;
+    public String getLeaderId() {
+        return leaderId;
     }
 
-    public long getHeartbeatsSent() {
-        return heartbeatsSent;
+    public synchronized long getHeartbeatsSent() {
+        return heartbeatsSentBefore + (replicator != null ? replicator.getHeartbeatRounds() : 0);
     }
 
     public long getHeartbeatsReceived() {
@@ -692,15 +691,19 @@ public class RaftNode {
         return lastHeartbeatReceived;
     }
 
+    /**
+     * Peers we exchanged an RPC with within the last election-timeout window.
+     */
     public int getConnectedPeerCount() {
-        return networkBase != null ? networkBase.getActivePeerCount() : 0;
+        long cutoff = System.currentTimeMillis() - 2 * ELECTION_TIMEOUT_MAX_MS;
+        return (int) lastContact.values().stream().filter(t -> t >= cutoff).count();
     }
 
     public String getVotedFor() {
         return votedFor;
     }
 
-    public int getVoteCount() {
+    public synchronized int getVoteCount() {
         return votesReceived.size();
     }
 
@@ -721,140 +724,14 @@ public class RaftNode {
 
     /**
      * Check if this node is currently the leader.
-     *
-     * @return true if leader, false otherwise
      */
     public boolean isLeader() {
         return state == RaftState.LEADER;
     }
 
     /**
-     * Send heartbeat and confirm leadership with majority.
-     * Used by ReadIndex protocol to ensure linearizable reads.
-     *
-     * @return CompletableFuture that completes with true if majority acknowledges
-     */
-    public CompletableFuture<Boolean> sendHeartbeatAndConfirmLeadership() {
-        if (state != RaftState.LEADER) {
-            return CompletableFuture.completedFuture(false);
-        }
-
-        CompletableFuture<Boolean> future = new CompletableFuture<>();
-
-        // Count acks: start with 1 for self
-        java.util.concurrent.atomic.AtomicInteger ackCount = new java.util.concurrent.atomic.AtomicInteger(1);
-        int totalNodes = getTotalNodes();
-        int majorityNeeded = (totalNodes / 2) + 1;
-
-        logger.debug("Sending heartbeat for leadership confirmation: need {} of {} nodes",
-                    majorityNeeded, totalNodes);
-
-        // If we're alone or already have majority, complete immediately
-        if (ackCount.get() >= majorityNeeded) {
-            future.complete(true);
-            return future;
-        }
-
-        // Send heartbeat
-        Message heartbeat = MessageSerializer.createHeartbeat(nodeId, currentTerm, commitIndex);
-
-        // Create a temporary handler for this confirmation
-        final long confirmationTerm = currentTerm;
-
-        // Register a one-time callback for APPEND_ENTRIES_RESPONSE messages
-        // We'll track responses and complete the future when we have majority
-        CompletableFuture.runAsync(() -> {
-            try {
-                networkBase.broadcastMessage(heartbeat);
-
-                // Wait a bit for responses (100ms should be enough for heartbeat acks)
-                Thread.sleep(100);
-
-                // Approximate the ack count from the replicator's match indices
-                // rather than tracking individual heartbeat responses
-                if (replicator != null) {
-                    int recentAcks = 1; // self
-                    for (String peerId : peers.keySet()) {
-                        Long matchIdx = matchIndex.get(peerId);
-                        if (matchIdx != null && matchIdx >= 0) {
-                            recentAcks++;
-                        }
-                    }
-
-                    if (recentAcks >= majorityNeeded && currentTerm == confirmationTerm) {
-                        future.complete(true);
-                    } else {
-                        future.complete(false);
-                    }
-                } else {
-                    future.complete(false);
-                }
-            } catch (Exception e) {
-                logger.warn("Error during heartbeat confirmation", e);
-                future.completeExceptionally(e);
-            }
-        });
-
-        return future;
-    }
-
-    /**************************************************************************************************
-     * TEST RELATED FUNCTIONS
-     */
-
-    // ====== Testing Initializer (no network startup) ======
-    void testInitializeForUnitTests() {
-        if (heartbeatScheduler == null) {
-            heartbeatScheduler = Executors.newSingleThreadScheduledExecutor(
-                    r -> new Thread(r, "HeartbeatTimer-" + nodeId));
-        }
-        if (electionScheduler == null) {
-            electionScheduler = Executors.newSingleThreadScheduledExecutor(
-                    r -> new Thread(r, "ElectionTimer-" + nodeId));
-        }
-        if (networkBase == null) {
-            logger.debug("Creating mock NetworkBase for unit tests (no sockets)");
-            networkBase = new NetworkBase(nodeId, port) {
-                @Override
-                public void sendMessage(String peerId, Message message) {
-                    // no-op during tests
-                    logger.debug("[Mock] sendMessage({}, {})", peerId, message.getType());
-                }
-
-                @Override
-                public void broadcastMessage(Message message) {
-                    // no-op during tests
-                    logger.debug("[Mock] broadcastMessage({})", message.getType());
-                }
-            };
-        }
-    }
-
-    // ====== Testing Accessors (package-private for unit tests only) ======
-    // These methods exist solely for testing Raft internal behavior.
-    // They delegate to private methods without exposing them publicly.
-
-    void testUpdateTerm(long newTerm) {
-        updateTerm(newTerm);
-    }
-
-    void testHandleRequestVote(Message message) {
-        handleRequestVote(message);
-    }
-
-    void testHandleAppendEntries(Message message) {
-        handleAppendEntries(message);
-    }
-
-    void testBecomeFollower() {
-        becomeFollower();
-    }
-
-    /**
      * Check if this node has a valid read lease.
      * A lease is valid only when the node is leader AND the lease hasn't expired.
-     *
-     * @return true if this node is leader with valid lease, false otherwise
      */
     public boolean hasValidReadLease() {
         return state == RaftState.LEADER && readLease.isValid();
@@ -862,11 +739,16 @@ public class RaftNode {
 
     /**
      * Get the remaining time on the read lease in milliseconds.
-     *
-     * @return remaining lease time in ms, or 0 if no valid lease
      */
     public long getLeaseRemainingMs() {
         return readLease.getRemainingMs();
     }
 
+    // ====== Testing Initializer (no network startup) ======
+    void testInitializeForUnitTests() {
+        if (timer == null) {
+            createExecutors();
+        }
+        running = true;
+    }
 }

@@ -1,315 +1,374 @@
 package com.distributed.cache.replication;
 
-import com.distributed.cache.network.NetworkBase;
+import com.distributed.cache.grpc.AppendEntriesRequest;
+import com.distributed.cache.grpc.AppendEntriesResponse;
+import com.distributed.cache.grpc.InstallSnapshotRequest;
+import com.distributed.cache.grpc.InstallSnapshotResponse;
 import com.distributed.cache.raft.LogEntry;
-import com.distributed.cache.raft.Message;
+import com.distributed.cache.raft.RaftNode;
+import com.distributed.cache.raft.Snapshot;
+import io.grpc.stub.StreamObserver;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.*;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 
 /**
- * LeaderReplicator manages log replication from the leader to followers.
+ * LeaderReplicator manages log replication from the leader to followers over gRPC.
  *
  * For each follower, it tracks:
  * - nextIndex: the next log entry to send to that follower
  * - matchIndex: the highest log entry known to be replicated on that follower
  *
- * The replicator continuously sends AppendEntries RPCs to all followers.
+ * At most one RPC is in flight per follower; a response immediately triggers the
+ * next send if the follower is still behind, and a heartbeat tick every
+ * HEARTBEAT_INTERVAL_MS covers idle periods. All state is guarded by the RaftNode
+ * monitor, so term changes and replication never interleave.
  */
 public class LeaderReplicator {
     private static final Logger logger = LoggerFactory.getLogger(LeaderReplicator.class);
 
-    private static final long REPLICATION_INTERVAL_MS = 50;
+    private static final int MAX_ENTRIES_PER_RPC = 512;
+    private static final long SNAPSHOT_RPC_TIMEOUT_MS = 10_000;
 
+    private final RaftNode node;
     private final String nodeId;
+    private final long term;
     private final RaftLog raftLog;
-    private final NetworkBase networkBase;
-    private final int currentTerm;
-    private final Map<String, String> peers;
+    private final long noOpIndex;
 
-    private final Map<String, Long> nextIndex;
-    private final Map<String, Long> matchIndex;
-    private final Map<String, Long> lastHeartbeatResponse; // Track last successful response time
+    private final Map<String, Long> nextIndex = new HashMap<>();
+    private final Map<String, Long> matchIndex = new HashMap<>();
+    private final Set<String> inFlight = new HashSet<>();
+    // wall-clock send time of the newest request each follower acknowledged in this term
+    private final Map<String, Long> lastAckSentAt = new HashMap<>();
+    private final List<PendingConfirm> pendingConfirms = new ArrayList<>();
 
-    private ScheduledExecutorService replicationExecutor;
-    private ScheduledFuture<?> replicationTask;
-    private Runnable leaseRenewalCallback; // Callback to renew lease on majority heartbeat
+    private ScheduledFuture<?> heartbeatTask;
+    private boolean stopped = false;
+    private long heartbeatRounds = 0;
+
+    private record PendingConfirm(long startedAt, CompletableFuture<Boolean> future) {
+    }
 
     /**
-     * Create a new LeaderReplicator
-     *
-     * @param nodeId      The leader's node ID
-     * @param currentTerm The current term
-     * @param raftLog     The Raft log
-     * @param networkBase The network manager
-     * @param peers       Map of peer IDs to addresses
+     * @param noOpIndex index of the NO_OP this leader appended; reads are only safe
+     *                  once it is committed (the leader then knows the commit index)
      */
-    public LeaderReplicator(String nodeId, int currentTerm, RaftLog raftLog,
-            NetworkBase networkBase, Map<String, String> peers) {
-        this.nodeId = nodeId;
-        this.currentTerm = currentTerm;
+    public LeaderReplicator(RaftNode node, long term, RaftLog raftLog, long noOpIndex) {
+        this.node = node;
+        this.nodeId = node.getNodeId();
+        this.term = term;
         this.raftLog = raftLog;
-        this.networkBase = networkBase;
-        this.peers = peers;
+        this.noOpIndex = noOpIndex;
 
-        this.nextIndex = new ConcurrentHashMap<>();
-        this.matchIndex = new ConcurrentHashMap<>();
-        this.lastHeartbeatResponse = new ConcurrentHashMap<>();
-
-        // Initialize nextIndex and matchIndex for all followers
         long lastLogIndex = raftLog.getLastIndex();
-        for (String peerId : peers.keySet()) {
+        for (String peerId : node.getPeerIds()) {
             nextIndex.put(peerId, lastLogIndex + 1);
             matchIndex.put(peerId, 0L);
-            lastHeartbeatResponse.put(peerId, 0L);
+            lastAckSentAt.put(peerId, 0L);
         }
-
-        logger.info("LeaderReplicator initialized for term {} with {} followers", currentTerm, peers.size());
+        logger.info("LeaderReplicator initialized for term {} with {} followers", term, nextIndex.size());
     }
 
     /**
-     * Set callback to be invoked when majority of followers respond to heartbeat
+     * Start the heartbeat/replication tick.
      */
-    public void setLeaseRenewalCallback(Runnable callback) {
-        this.leaseRenewalCallback = callback;
+    public void startReplication(ScheduledExecutorService timer, long intervalMs) {
+        heartbeatTask = timer.scheduleAtFixedRate(this::tick, 0, intervalMs, TimeUnit.MILLISECONDS);
     }
 
     /**
-     * Start replicating to all followers
-     */
-    public void startReplication() {
-        if (replicationExecutor == null || replicationExecutor.isShutdown()) {
-            replicationExecutor = Executors.newSingleThreadScheduledExecutor(
-                    r -> new Thread(r, "ReplicationTimer-" + nodeId));
-        }
-
-        logger.info("Starting log replication to {} followers", peers.size());
-        replicationTask = replicationExecutor.scheduleAtFixedRate(
-                this::replicateToAllFollowers,
-                0,
-                REPLICATION_INTERVAL_MS,
-                TimeUnit.MILLISECONDS);
-    }
-
-    /**
-     * Stop replication (called when stepping down from leader)
+     * Stop replication (called when stepping down from leader). Caller holds the node lock.
      */
     public void stopReplication() {
-        if (replicationTask != null && !replicationTask.isCancelled()) {
-            replicationTask.cancel(false);
-            logger.info("Stopped replication task");
+        stopped = true;
+        if (heartbeatTask != null) {
+            heartbeatTask.cancel(false);
         }
-
-        if (replicationExecutor != null && !replicationExecutor.isShutdown()) {
-            replicationExecutor.shutdown();
-            logger.info("Shut down replication executor");
+        for (PendingConfirm p : pendingConfirms) {
+            p.future().complete(false);
         }
+        pendingConfirms.clear();
     }
 
-    /**
-     * Replicate to all followers
-     */
-    private void replicateToAllFollowers() {
-        for (String followerId : peers.keySet()) {
-            replicateToFollower(followerId);
-        }
-        updateCommitIndex();
-    }
-
-    /**
-     * Replicate to a specific follower
-     */
-    private void replicateToFollower(String followerId) {
-        try {
-            long followerNextIndex = nextIndex.getOrDefault(followerId, 1L);
-            long prevLogIndex = followerNextIndex - 1;
-            int prevLogTerm = 0;
-
-            if (prevLogIndex > 0) {
-                LogEntry prevEntry = raftLog.getEntry(prevLogIndex);
-                if (prevEntry != null) {
-                    prevLogTerm = prevEntry.getTerm();
-                }
-            }
-
-            // Get entries to send
-            List<LogEntry> entries = raftLog.getEntriesSince(followerNextIndex);
-
-            // Create and send AppendEntries message with log entries
-            Message message = new Message(Message.MessageType.APPEND_ENTRIES, currentTerm, nodeId);
-            message.setLeaderId(nodeId);
-            message.setPrevLogIndex(prevLogIndex);
-            message.setPrevLogTerm(prevLogTerm);
-            message.setLeaderCommit(raftLog.getCommitIndex());
-            message.setEntries(entries); // Now we can set the entries!
-
-            networkBase.sendMessage(followerId, message);
-
-            if (entries.isEmpty()) {
-                logger.trace("Sent heartbeat to follower {}", followerId);
-            } else {
-                logger.debug("Sent {} entries to follower {} (nextIndex={})",
-                        entries.size(), followerId, followerNextIndex);
-            }
-
-        } catch (Exception e) {
-            logger.error("Failed to replicate to follower {}", followerId, e);
-        }
-    }
-
-    /**
-     * Handle AppendEntries response from a follower
-     */
-    public synchronized void handleAppendEntriesResponse(AppendEntriesResponse response) {
-        String followerId = response.getFollowerId();
-
-        // Ignore responses from old terms
-        if (response.getTerm() > currentTerm) {
-            logger.warn("Received AppendEntries response with higher term {} (ours: {})",
-                    response.getTerm(), currentTerm);
-            // Leader should step down (handled by RaftNode)
-            return;
-        }
-
-        if (response.isSuccess()) {
-            // Update nextIndex and matchIndex
-            long newMatchIndex = response.getMatchIndex();
-            matchIndex.put(followerId, newMatchIndex);
-            nextIndex.put(followerId, newMatchIndex + 1);
-
-            // Track heartbeat response time
-            lastHeartbeatResponse.put(followerId, System.currentTimeMillis());
-
-            logger.debug("Follower {} matched up to index {}", followerId, newMatchIndex);
-
-            // Check if we have majority of recent heartbeats and renew lease
-            checkAndRenewLease();
-
-            // Try to advance commit index
-            updateCommitIndex();
-        } else {
-            // Log inconsistency - use aggressive backtracking for faster catch-up
-            long currentNextIndex = nextIndex.getOrDefault(followerId, 1L);
-            if (currentNextIndex > 1) {
-                // IMPROVED: Use exponential backoff for faster catch-up
-                // If follower is far behind (e.g., just restarted), this helps catch up quickly
-                long decrement = Math.max(1, (currentNextIndex - 1) / 2);
-                long newNextIndex = Math.max(1, currentNextIndex - decrement);
-
-                nextIndex.put(followerId, newNextIndex);
-                logger.info(
-                        "Follower {} rejected AppendEntries, aggressively backtracking nextIndex from {} to {} (decrement={})",
-                        followerId, currentNextIndex, newNextIndex, decrement);
-
-                // Immediately retry with the decremented index
-                replicateToFollower(followerId);
-            }
-        }
-    }
-
-    /**
-     * Check if majority of followers have responded to heartbeat recently
-     * and invoke lease renewal callback if so.
-     */
-    private synchronized void checkAndRenewLease() {
-        if (leaseRenewalCallback == null) {
-            return;
-        }
-
-        long now = System.currentTimeMillis();
-        long recentThreshold = now - 100; // Responses within last 100ms are considered recent
-
-        // Count recent heartbeat responses
-        int recentResponses = 0;
-        for (Long lastResponse : lastHeartbeatResponse.values()) {
-            if (lastResponse >= recentThreshold) {
-                recentResponses++;
-            }
-        }
-
-        // Check if we have majority
-        int totalNodes = peers.size() + 1; // followers + leader
-        int majority = (totalNodes / 2) + 1;
-
-        if (recentResponses + 1 >= majority) { // +1 for leader itself
-            leaseRenewalCallback.run();
-            logger.trace("Lease renewed: {}/{} recent heartbeat responses", recentResponses, peers.size());
-        }
-    }
-
-    /**
-     * Update commit index based on majority replication
-     *
-     * If there exists an N such that N > commitIndex, a majority of
-     * matchIndex[i] >= N, and log[N].term == currentTerm, then set commitIndex = N
-     */
-    private synchronized void updateCommitIndex() {
-        long currentCommitIndex = raftLog.getCommitIndex();
-        long lastLogIndex = raftLog.getLastIndex();
-
-        // Try each index from lastLogIndex down to currentCommitIndex + 1
-        for (long n = lastLogIndex; n > currentCommitIndex; n--) {
-            LogEntry entry = raftLog.getEntry(n);
-            if (entry == null || entry.getTerm() != currentTerm) {
-                continue; // Only commit entries from current term
-            }
-
-            // Count how many nodes have replicated this entry
-            int replicatedCount = 1; // Leader always has it
-            for (Long match : matchIndex.values()) {
-                if (match >= n) {
-                    replicatedCount++;
-                }
-            }
-
-            // Check if majority has replicated
-            int totalNodes = peers.size() + 1; // followers + leader
-            int majority = (totalNodes / 2) + 1;
-
-            if (replicatedCount >= majority) {
-                raftLog.setCommitIndex(n);
-                logger.info("Advanced commitIndex to {} (replicated on {}/{} nodes)",
-                        n, replicatedCount, totalNodes);
+    private void tick() {
+        synchronized (node) {
+            if (stopped) {
                 return;
             }
+            heartbeatRounds++;
+            for (String peerId : nextIndex.keySet()) {
+                sendTo(peerId);
+            }
+            advanceCommitIndex();
         }
     }
 
     /**
-     * Get the next index for a follower (for testing/debugging)
+     * Push newly appended entries out right away instead of waiting for the next tick.
+     * Caller holds the node lock.
      */
-    public long getNextIndex(String followerId) {
-        return nextIndex.getOrDefault(followerId, 0L);
+    public void kick() {
+        for (String peerId : nextIndex.keySet()) {
+            sendTo(peerId);
+        }
+        advanceCommitIndex();
+    }
+
+    // Caller holds the node lock.
+    private void sendTo(String peerId) {
+        if (stopped || inFlight.contains(peerId)) {
+            return;
+        }
+        long next = nextIndex.get(peerId);
+        long sentAt = System.currentTimeMillis();
+
+        if (next <= raftLog.getSnapshotIndex()) {
+            sendSnapshot(peerId, sentAt);
+            return;
+        }
+
+        long prevLogIndex = next - 1;
+        int prevLogTerm = raftLog.getTermAt(prevLogIndex);
+        if (prevLogTerm == -1) {
+            // compacted since the check above
+            sendSnapshot(peerId, sentAt);
+            return;
+        }
+        AppendEntriesRequest.Builder request = AppendEntriesRequest.newBuilder()
+                .setTerm(term)
+                .setLeaderId(nodeId)
+                .setPrevLogIndex(prevLogIndex)
+                .setPrevLogTerm(prevLogTerm)
+                .setLeaderCommit(raftLog.getCommitIndex());
+        for (LogEntry entry : raftLog.getEntries(next, MAX_ENTRIES_PER_RPC)) {
+            request.addEntries(entry.toProto());
+        }
+
+        inFlight.add(peerId);
+        node.raftStub(peerId).appendEntries(request.build(), observer(peerId,
+                response -> onAppendEntriesResponse(peerId, sentAt, response)));
+    }
+
+    private void sendSnapshot(String peerId, long sentAt) {
+        Snapshot snapshot = node.getSnapshotManager().getLatestSnapshot();
+        if (snapshot == null) {
+            logger.error("Follower {} needs index {} but no snapshot is available", peerId, nextIndex.get(peerId));
+            return;
+        }
+        logger.info("Sending snapshot (lastIndex={}) to follower {}", snapshot.getLastIncludedIndex(), peerId);
+        InstallSnapshotRequest request = InstallSnapshotRequest.newBuilder()
+                .setTerm(term)
+                .setLeaderId(nodeId)
+                .setSnapshot(snapshot.toProto())
+                .build();
+        inFlight.add(peerId);
+        // the snapshot may carry the whole state, so allow more than the heartbeat deadline
+        node.raftStub(peerId).withDeadlineAfter(SNAPSHOT_RPC_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                .installSnapshot(request, observer(peerId,
+                response -> onInstallSnapshotResponse(peerId, sentAt, snapshot.getLastIncludedIndex(), response)));
+    }
+
+    private <T> StreamObserver<T> observer(String peerId, Consumer<T> onResponse) {
+        return new StreamObserver<>() {
+            @Override
+            public void onNext(T response) {
+                synchronized (node) {
+                    inFlight.remove(peerId);
+                    if (!stopped) {
+                        onResponse.accept(response);
+                    }
+                }
+            }
+
+            @Override
+            public void onError(Throwable t) {
+                synchronized (node) {
+                    inFlight.remove(peerId);
+                }
+                node.onPeerUnreachable(peerId, t);
+            }
+
+            @Override
+            public void onCompleted() {
+            }
+        };
+    }
+
+    // Caller holds the node lock.
+    private void onAppendEntriesResponse(String peerId, long sentAt, AppendEntriesResponse response) {
+        node.recordContact(peerId);
+        if (response.getTerm() > term) {
+            node.stepDown(response.getTerm());
+            return;
+        }
+        acknowledge(peerId, sentAt);
+
+        if (response.getSuccess()) {
+            long newMatch = response.getMatchIndex();
+            if (newMatch > matchIndex.get(peerId)) {
+                matchIndex.put(peerId, newMatch);
+            }
+            nextIndex.put(peerId, Math.max(nextIndex.get(peerId), newMatch + 1));
+            advanceCommitIndex();
+        } else {
+            // Back up: never past the follower's last entry, always by at least one
+            long current = nextIndex.get(peerId);
+            long backedUp = Math.max(1, Math.min(current - 1, response.getLastLogIndex() + 1));
+            nextIndex.put(peerId, backedUp);
+            logger.debug("Follower {} rejected AppendEntries, nextIndex {} -> {}", peerId, current, backedUp);
+        }
+
+        if (nextIndex.get(peerId) <= raftLog.getLastIndex() || !pendingConfirms.isEmpty()) {
+            sendTo(peerId);
+        }
+    }
+
+    // Caller holds the node lock.
+    private void onInstallSnapshotResponse(String peerId, long sentAt, long snapshotIndex,
+            InstallSnapshotResponse response) {
+        node.recordContact(peerId);
+        if (response.getTerm() > term) {
+            node.stepDown(response.getTerm());
+            return;
+        }
+        acknowledge(peerId, sentAt);
+        matchIndex.put(peerId, Math.max(matchIndex.get(peerId), snapshotIndex));
+        nextIndex.put(peerId, snapshotIndex + 1);
+        advanceCommitIndex();
+        sendTo(peerId);
     }
 
     /**
-     * Get the match index for a follower (for testing/debugging)
+     * A follower answered with our term, i.e. it still accepts us as leader as of the
+     * time the request was sent. Feeds both the read lease and ReadIndex confirmations.
      */
+    private void acknowledge(String peerId, long sentAt) {
+        lastAckSentAt.merge(peerId, sentAt, Math::max);
+
+        long quorumAckTime = quorumAckTime();
+        node.renewLease(quorumAckTime);
+
+        pendingConfirms.removeIf(p -> {
+            // strictly later: a request sent in the same millisecond may predate the read
+            if (quorumAckTime > p.startedAt()) {
+                p.future().complete(true);
+                return true;
+            }
+            return false;
+        });
+    }
+
+    /**
+     * Latest time T such that a majority (counting the leader itself) acknowledged a
+     * request sent at or after T.
+     */
+    private long quorumAckTime() {
+        List<Long> times = new ArrayList<>(lastAckSentAt.values());
+        times.add(Long.MAX_VALUE); // the leader always agrees with itself
+        times.sort(Collections.reverseOrder());
+        return times.get(majority() - 1);
+    }
+
+    private int majority() {
+        return (nextIndex.size() + 1) / 2 + 1;
+    }
+
+    /**
+     * If there exists an N such that N > commitIndex, a majority of
+     * matchIndex[i] >= N, and log[N].term == currentTerm, then set commitIndex = N
+     * (Raft §5.3, §5.4.2). Caller holds the node lock.
+     */
+    private void advanceCommitIndex() {
+        List<Long> matches = new ArrayList<>(matchIndex.values());
+        matches.add(raftLog.getLastIndex()); // leader's own log
+        matches.sort(Collections.reverseOrder());
+        long n = matches.get(majority() - 1);
+
+        if (n > raftLog.getCommitIndex() && raftLog.getTermAt(n) == term) {
+            raftLog.setCommitIndex(n);
+            logger.debug("Advanced commitIndex to {}", n);
+            node.signalApply();
+        }
+    }
+
+    /**
+     * ReadIndex step 2: complete with true once a majority acknowledges a heartbeat
+     * sent after this call, proving we were still leader when the read started.
+     * Caller holds the node lock.
+     */
+    public CompletableFuture<Boolean> confirmLeadership() {
+        CompletableFuture<Boolean> future = new CompletableFuture<>();
+        if (stopped) {
+            future.complete(false);
+            return future;
+        }
+        if (nextIndex.isEmpty()) {
+            future.complete(true);
+            return future;
+        }
+        pendingConfirms.add(new PendingConfirm(System.currentTimeMillis(), future));
+        kick();
+        return future;
+    }
+
+    /**
+     * True once this leader's NO_OP is committed, i.e. its commitIndex is current.
+     */
+    public boolean isReadReady() {
+        return raftLog.getCommitIndex() >= noOpIndex;
+    }
+
+    public long getHeartbeatRounds() {
+        return heartbeatRounds;
+    }
+
+    public long getNextIndex(String followerId) {
+        synchronized (node) {
+            return nextIndex.getOrDefault(followerId, 0L);
+        }
+    }
+
     public long getMatchIndex(String followerId) {
-        return matchIndex.getOrDefault(followerId, 0L);
+        synchronized (node) {
+            return matchIndex.getOrDefault(followerId, 0L);
+        }
     }
 
     /**
      * Get all next indices (for replication state API)
      */
     public Map<String, Long> getAllNextIndex() {
-        return new ConcurrentHashMap<>(nextIndex);
+        synchronized (node) {
+            return new HashMap<>(nextIndex);
+        }
     }
 
     /**
      * Get all match indices (for replication state API)
      */
     public Map<String, Long> getAllMatchIndex() {
-        return new ConcurrentHashMap<>(matchIndex);
+        synchronized (node) {
+            return new HashMap<>(matchIndex);
+        }
     }
 
     /**
      * Get all peer IDs
      */
-    public java.util.Set<String> getPeerIds() {
-        return peers.keySet();
+    public Set<String> getPeerIds() {
+        return nextIndex.keySet();
     }
 }

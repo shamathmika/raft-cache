@@ -18,6 +18,8 @@ function App() {
     { id: 'node1', port: 8081, state: 'UNKNOWN', term: 0, logSize: 0, lease: false },
     { id: 'node2', port: 8082, state: 'UNKNOWN', term: 0, logSize: 0, lease: false },
     { id: 'node3', port: 8083, state: 'UNKNOWN', term: 0, logSize: 0, lease: false },
+    { id: 'node4', port: 8084, state: 'UNKNOWN', term: 0, logSize: 0, lease: false },
+    { id: 'node5', port: 8085, state: 'UNKNOWN', term: 0, logSize: 0, lease: false },
   ])
   const [logs, setLogs] = useState([])
   const [testKey, setTestKey] = useState('key1')

@@ -4,8 +4,6 @@ import org.junit.jupiter.api.*;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.util.HashMap;
-import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -17,50 +15,23 @@ import static org.junit.jupiter.api.Assertions.*;
 class RaftNodeElectionTest {
     private static final Logger logger = LoggerFactory.getLogger(RaftNodeElectionTest.class);
 
+    private LocalCluster cluster;
     private RaftNode node1;
     private RaftNode node2;
     private RaftNode node3;
 
     @BeforeEach
     void setUp() throws Exception {
-        // use ports distinct and unlikely to conflict on CI
-        node1 = new RaftNode("node1", 8001);
-        node2 = new RaftNode("node2", 8002);
-        node3 = new RaftNode("node3", 8003);
-
-        // Configure peers BEFORE start to ensure they try to dial
-        node1.configurePeers(Map.of("node2", "localhost:8002", "node3", "localhost:8003"));
-        node2.configurePeers(Map.of("node1", "localhost:8001", "node3", "localhost:8003"));
-        node3.configurePeers(Map.of("node1", "localhost:8001", "node2", "localhost:8002"));
-
-        // Start all nodes
-        node1.start();
-        node2.start();
-        node3.start();
-
-        long deadline = System.currentTimeMillis() + 20_000;
-        while (System.currentTimeMillis() < deadline) {
-            int n1 = node1.getConnectedPeerCount();
-            int n2 = node2.getConnectedPeerCount();
-            int n3 = node3.getConnectedPeerCount();
-            if (n1 == 2 && n2 == 2 && n3 == 2)
-                break;
-            Thread.sleep(300);
-        }
-
-        assertEquals(2, node1.getConnectedPeerCount(), "Node1 should be connected to 2 peers");
-        assertEquals(2, node2.getConnectedPeerCount(), "Node2 should be connected to 2 peers");
-        assertEquals(2, node3.getConnectedPeerCount(), "Node3 should be connected to 2 peers");
+        // 3 nodes over gRPC on ephemeral ports
+        cluster = new LocalCluster("election", 3);
+        node1 = cluster.node(0);
+        node2 = cluster.node(1);
+        node3 = cluster.node(2);
     }
 
     @AfterEach
     void tearDown() {
-        if (node1 != null)
-            node1.shutdown();
-        if (node2 != null)
-            node2.shutdown();
-        if (node3 != null)
-            node3.shutdown();
+        cluster.close();
     }
 
     @Test
@@ -95,8 +66,7 @@ class RaftNodeElectionTest {
     @Order(3)
     @DisplayName("Test 3: Election produces one leader")
     void testElectionProducesLeader() throws InterruptedException {
-        // Wait for election to complete
-        Thread.sleep(600);
+        cluster.awaitLeader(5000);
 
         // Count leaders
         int leaderCount = 0;
@@ -125,8 +95,7 @@ class RaftNodeElectionTest {
     @Order(4)
     @DisplayName("Test 4: Leader sends heartbeats to followers")
     void testLeaderSendsHeartbeats() throws InterruptedException {
-        // Wait for election
-        Thread.sleep(600);
+        cluster.awaitLeader(5000);
 
         // Find leader
         RaftNode leader = null;
@@ -172,8 +141,7 @@ class RaftNodeElectionTest {
     @Order(5)
     @DisplayName("Test 5: Heartbeats prevent unnecessary elections")
     void testHeartbeatsPreventElections() throws InterruptedException {
-        // Wait for first election
-        Thread.sleep(600);
+        cluster.awaitLeader(5000);
 
         // Record election counts
         long elections1 = node1.getElectionsStarted();
@@ -224,8 +192,7 @@ class RaftNodeElectionTest {
     @Order(7)
     @DisplayName("Test 7: Winner has majority votes")
     void testWinnerHasMajority() throws InterruptedException {
-        // Wait for election
-        Thread.sleep(600);
+        cluster.awaitLeader(5000);
 
         // Find leader
         RaftNode leader = null;
@@ -253,8 +220,7 @@ class RaftNodeElectionTest {
     @Order(8)
     @DisplayName("Test 8: All nodes converge to same term")
     void testTermConvergence() throws InterruptedException {
-        // Wait for election and stabilization
-        Thread.sleep(800);
+        cluster.awaitLeader(5000);
 
         long term1 = node1.getCurrentTerm();
         long term2 = node2.getCurrentTerm();
@@ -277,8 +243,7 @@ class RaftNodeElectionTest {
     @Order(9)
     @DisplayName("Test 9: System remains stable after election")
     void testSystemStability() throws InterruptedException {
-        // Wait for election
-        Thread.sleep(600);
+        cluster.awaitLeader(5000);
 
         RaftNode leader = null;
         if (node1.getState() == RaftState.LEADER)
@@ -312,8 +277,7 @@ class RaftNodeElectionTest {
     @Order(10)
     @DisplayName("Test 10: Heartbeat frequency is correct")
     void testHeartbeatFrequency() throws InterruptedException {
-        // Wait for election
-        Thread.sleep(600);
+        cluster.awaitLeader(5000);
 
         // Find leader
         RaftNode leader = null;
@@ -350,8 +314,7 @@ class RaftNodeElectionTest {
     @Order(11)
     @DisplayName("Test 11: Statistics are tracked correctly")
     void testStatistics() throws InterruptedException {
-        // Wait for election
-        Thread.sleep(800);
+        cluster.awaitLeader(5000);
 
         // At least one election should have started
         long totalElections = node1.getElectionsStarted() +
@@ -396,25 +359,13 @@ class RaftNodeElectionTest {
     @Order(12)
     @DisplayName("Test 12: Multiple elections can occur")
     void testMultipleElections() throws InterruptedException {
-        // Wait for first election
-        Thread.sleep(600);
+        cluster.awaitLeader(5000);
+        RaftNode first = cluster.running().stream().filter(RaftNode::isLeader).findFirst().orElseThrow();
+        cluster.stop(cluster.indexOf(first));
+        cluster.awaitLeader(5000);
 
-        // Manually trigger another election by advancing term on all nodes
-        node1.setCurrentTerm(node1.getCurrentTerm() + 1);
-        node2.setCurrentTerm(node2.getCurrentTerm() + 1);
-        node3.setCurrentTerm(node3.getCurrentTerm() + 1);
-
-        // Wait for new election
-        Thread.sleep(600);
-
-        // System should still converge to one leader
-        int leaderCount = 0;
-        if (node1.getState() == RaftState.LEADER)
-            leaderCount++;
-        if (node2.getState() == RaftState.LEADER)
-            leaderCount++;
-        if (node3.getState() == RaftState.LEADER)
-            leaderCount++;
+        // The surviving two nodes still form a majority and converge to one leader
+        long leaderCount = cluster.running().stream().filter(RaftNode::isLeader).count();
 
         assertEquals(1, leaderCount, "Should still have exactly one leader");
 

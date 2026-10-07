@@ -7,7 +7,10 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Main entry point for the Distributed Raft Cache
+ * Main entry point for the Distributed Raft Cache.
+ *
+ * java -jar raft-cache.jar --config node1.yaml   (YAML config)
+ * java -jar raft-cache.jar                       (NODE_ID / GRPC_PORT / HTTP_PORT / CLUSTER_MEMBERS env)
  */
 public class Main {
     private static final Logger logger = LoggerFactory.getLogger(Main.class);
@@ -16,44 +19,38 @@ public class Main {
         logger.info("Starting Distributed Raft Cache...");
 
         try {
-            // ----------------------------------------------------------
-            // Parse command line arguments
-            // ----------------------------------------------------------
-            String configPath = null;
-
+            NodeConfiguration config;
             if (args.length >= 2 && args[0].equals("--config")) {
-                configPath = args[1];
+                config = NodeConfiguration.load(args[1]);
+            } else if (args.length == 0) {
+                config = NodeConfiguration.fromEnv(System.getenv());
             } else {
-                System.err.println("Usage: java -jar raft-cache.jar --config <path-to-yaml>");
+                System.err.println("Usage: java -jar raft-cache.jar [--config <path-to-yaml>]");
                 System.exit(1);
+                return;
             }
+            logger.info("Loaded configuration for {}: grpcPort={}, httpPort={}, peers={}",
+                    config.getNodeId(), config.getRaftPort(), config.getHttpPort(), config.getPeerMap());
 
-            // ----------------------------------------------------------
-            // Load node configuration
-            // ----------------------------------------------------------
-            NodeConfiguration config = NodeConfiguration.load(configPath);
-            logger.info("Loaded configuration for {}: raftPort={}, httpPort={}, dataDir={}",
-                    config.getNodeId(), config.getRaftPort(), config.getHttpPort(), config.getDataDir());
-
-            // ----------------------------------------------------------
-            // Initialize Raft node and HTTP server
-            // ----------------------------------------------------------
             RaftNode node = new RaftNode(config.getNodeId(), config.getRaftPort());
             node.configurePeers(config.getPeerMap());
             node.start();
 
-            CacheRESTServer httpServer = new CacheRESTServer(node, config.getHttpPort(), config.getHttpPeerMap());
-            httpServer.start();
+            CacheRESTServer httpServer = null;
+            if (config.getHttpPort() > 0) {
+                httpServer = new CacheRESTServer(node, config.getHttpPort());
+                httpServer.start();
+            }
 
-            logger.info("Node {} started successfully (Raft on port {}, HTTP on port {})",
+            logger.info("Node {} started successfully (gRPC on port {}, HTTP on port {})",
                     config.getNodeId(), config.getRaftPort(), config.getHttpPort());
 
-            // ----------------------------------------------------------
-            // Handle graceful shutdown
-            // ----------------------------------------------------------
+            CacheRESTServer http = httpServer;
             Runtime.getRuntime().addShutdownHook(new Thread(() -> {
                 logger.info("Shutting down node {}...", config.getNodeId());
-                httpServer.stop();
+                if (http != null) {
+                    http.stop();
+                }
                 node.shutdown();
             }));
 

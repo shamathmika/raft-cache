@@ -1,5 +1,6 @@
 package com.distributed.cache.demo;
 
+import com.distributed.cache.raft.NotLeaderException;
 import com.distributed.cache.raft.RaftNode;
 import com.distributed.cache.raft.RaftState;
 import com.distributed.cache.store.KeyValueStore;
@@ -9,7 +10,6 @@ import org.slf4j.LoggerFactory;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Scanner;
-import java.util.concurrent.CompletableFuture;
 
 /**
  * Command line client for the Raft-based key-value store.
@@ -134,10 +134,9 @@ public class KVStoreDemo {
         try {
             System.out.println("Executing PUT " + key + " = " + value);
             long seq = System.currentTimeMillis();
-            CompletableFuture<String> future = kvStore.put(key, value, nodeId, seq);
-            String result = future.get();
-            System.out.println("SUCCESS: " + key + " = " + result);
-        } catch (KeyValueStore.NotLeaderException e) {
+            long index = kvStore.put(key, value, nodeId, seq).get();
+            System.out.println("SUCCESS: " + key + " = " + value + " (log index " + index + ")");
+        } catch (NotLeaderException e) {
             System.err.println("ERROR: This node is not the leader. Please try on the leader node.");
         } catch (Exception e) {
             System.err.println("ERROR: " + e.getMessage());
@@ -157,14 +156,9 @@ public class KVStoreDemo {
         try {
             System.out.println("Executing DELETE " + key);
             long seq = System.currentTimeMillis();
-            CompletableFuture<Boolean> future = kvStore.delete(key, nodeId, seq);
-            Boolean result = future.get();
-            if (result) {
-                System.out.println("SUCCESS: Deleted " + key);
-            } else {
-                System.out.println("FAILED: Could not delete " + key);
-            }
-        } catch (KeyValueStore.NotLeaderException e) {
+            long index = kvStore.delete(key, nodeId, seq).get();
+            System.out.println("SUCCESS: Deleted " + key + " (log index " + index + ")");
+        } catch (NotLeaderException e) {
             System.err.println("ERROR: This node is not the leader. Please try on the leader node.");
         } catch (Exception e) {
             System.err.println("ERROR: " + e.getMessage());

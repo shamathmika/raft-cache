@@ -6,24 +6,32 @@ import org.slf4j.LoggerFactory;
 /**
  * Manages read lease for fast, safe reads.
  * Leader maintains a lease during which it can serve reads without heartbeat confirmation.
+ *
+ * The lease starts when the heartbeat round a majority acknowledged was SENT (not
+ * when the acks arrived), and lasts less than the minimum election timeout. Followers
+ * refuse votes for an election timeout after hearing from the leader, so no other
+ * leader can exist while the lease is valid (modulo clock drift, which the gap
+ * between lease duration and election timeout absorbs).
  */
 public class ReadLease {
     private static final Logger logger = LoggerFactory.getLogger(ReadLease.class);
-    private static final long LEASE_DURATION_MS = 1000;  // 1 second lease
 
+    private final long durationMs;
     private volatile long leaseExpiresAt = 0;
-    private final Object lock = new Object();
+
+    public ReadLease(long durationMs) {
+        this.durationMs = durationMs;
+    }
 
     /**
-     * Renews the lease for LEASE_DURATION_MS from now.
-     * Called after successful heartbeat to majority.
+     * Extend the lease to sentAtMillis + duration, where sentAtMillis is when the
+     * majority-acknowledged heartbeat round was sent.
      */
-    public void renewLease() {
-        synchronized (lock) {
-            long newExpiry = System.currentTimeMillis() + LEASE_DURATION_MS;
-            this.leaseExpiresAt = newExpiry;
-            logger.debug("Lease renewed until {} ({}ms from now)",
-                        newExpiry, LEASE_DURATION_MS);
+    public synchronized void renewLease(long sentAtMillis) {
+        long newExpiry = sentAtMillis + durationMs;
+        if (newExpiry > leaseExpiresAt) {
+            leaseExpiresAt = newExpiry;
+            logger.trace("Lease renewed until {}", newExpiry);
         }
     }
 
@@ -31,30 +39,22 @@ public class ReadLease {
      * Checks if the lease is currently valid.
      */
     public boolean isValid() {
-        long remaining = leaseExpiresAt - System.currentTimeMillis();
-        boolean valid = remaining > 0;
-        if (valid) {
-            logger.trace("Lease valid, {}ms remaining", remaining);
-        }
-        return valid;
+        return leaseExpiresAt - System.currentTimeMillis() > 0;
     }
 
     /**
      * Invalidates the lease immediately.
      * Called when stepping down from leader.
      */
-    public void invalidate() {
-        synchronized (lock) {
-            this.leaseExpiresAt = 0;
-            logger.info("Lease invalidated");
-        }
+    public synchronized void invalidate() {
+        leaseExpiresAt = 0;
+        logger.debug("Lease invalidated");
     }
 
     /**
      * Returns remaining lease time in milliseconds.
      */
     public long getRemainingMs() {
-        long remaining = leaseExpiresAt - System.currentTimeMillis();
-        return Math.max(0, remaining);
+        return Math.max(0, leaseExpiresAt - System.currentTimeMillis());
     }
 }

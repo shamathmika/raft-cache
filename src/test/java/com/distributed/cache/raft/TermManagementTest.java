@@ -1,8 +1,9 @@
 package com.distributed.cache.raft;
 
+import com.distributed.cache.grpc.AppendEntriesRequest;
+import com.distributed.cache.grpc.RequestVoteRequest;
 import com.distributed.cache.persistence.PersistentState;
 import org.junit.jupiter.api.*;
-import java.io.File;
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
@@ -15,15 +16,11 @@ public class TermManagementTest {
 
     @BeforeEach
     void setUp() {
-        File dir = new File("data/node-testTerm");
-        if (dir.exists()) {
-            File stateFile = new File(dir, "persistent-state.properties");
-            if (stateFile.exists())
-                stateFile.delete();
-        }
+        // fresh term, vote and log for every test
+        LocalCluster.deleteData("testTerm");
 
         node = new RaftNode("testTerm", 9001);
-        node.testInitializeForUnitTests(); // <-- ADD THIS LINE
+        node.testInitializeForUnitTests();
     }
 
     @AfterEach
@@ -36,7 +33,7 @@ public class TermManagementTest {
     void testUpdateTermHigherReplacesOldTermAndBecomesFollower() {
         node.setCurrentTerm(2);
         node.becomeLeader();
-        node.testUpdateTerm(5);
+        node.stepDown(5);
         assertEquals(5, node.getCurrentTerm());
         assertEquals(RaftState.FOLLOWER, node.getState());
         assertNull(node.getVotedFor());
@@ -46,7 +43,7 @@ public class TermManagementTest {
     @Order(2)
     void testUpdateTermLowerIsIgnored() {
         node.setCurrentTerm(10);
-        node.testUpdateTerm(5);
+        node.stepDown(5);
         assertEquals(10, node.getCurrentTerm());
     }
 
@@ -54,12 +51,11 @@ public class TermManagementTest {
     @Order(3)
     void testVoteGrantingPersistsVotedFor() {
         node.setCurrentTerm(1);
-        node.testBecomeFollower();
-        Message msg = new Message(Message.MessageType.REQUEST_VOTE, 1, "node2");
-        msg.setCandidateId("node2");
+        node.becomeFollower();
+        RequestVoteRequest msg = RequestVoteRequest.newBuilder().setTerm(1).setCandidateId("node2").build();
 
         // Should grant and persist vote
-        node.testHandleRequestVote(msg);
+        assertTrue(node.handleRequestVote(msg).getVoteGranted());
 
         PersistentState ps = new PersistentState("testTerm");
         assertEquals("node2", ps.getStoredVotedFor());
@@ -70,7 +66,7 @@ public class TermManagementTest {
     void testLeaderStepsDownOnHigherTerm() {
         node.setCurrentTerm(2);
         node.becomeLeader();
-        node.testUpdateTerm(5);
+        node.stepDown(5);
         assertEquals(RaftState.FOLLOWER, node.getState());
     }
 
@@ -89,8 +85,8 @@ public class TermManagementTest {
     @Order(6)
     void testFollowerRejectsOldLeaderHeartbeat() {
         node.setCurrentTerm(5);
-        Message oldHeartbeat = new Message(Message.MessageType.APPEND_ENTRIES, 3, "oldLeader");
-        node.testHandleAppendEntries(oldHeartbeat);
+        AppendEntriesRequest oldHeartbeat = AppendEntriesRequest.newBuilder().setTerm(3).setLeaderId("oldLeader").build();
+        assertFalse(node.handleAppendEntries(oldHeartbeat).getSuccess());
         assertEquals(5, node.getCurrentTerm());
     }
 }

@@ -16,7 +16,8 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
  * The log is stored both in-memory (for fast access) and on disk (for durability).
  * All operations are thread-safe using read-write locks.
  *
- * Log indices are 1-based (index 0 represents "before the first entry").
+ * Log indices are 1-based. Entries up to {@code snapshotIndex} have been compacted
+ * into a snapshot; the in-memory list holds entries snapshotIndex+1 .. lastIndex.
  */
 public class RaftLog {
     private static final Logger logger = LoggerFactory.getLogger(RaftLog.class);
@@ -24,6 +25,9 @@ public class RaftLog {
     private final List<LogEntry> entries;
     private final LogPersistence persistence;
     private final ReadWriteLock lock;
+
+    private long snapshotIndex = 0;
+    private int snapshotTerm = 0;
 
     private volatile long commitIndex;
     private volatile long lastApplied;
@@ -43,8 +47,21 @@ public class RaftLog {
         // Load existing log from disk
         List<LogEntry> loadedEntries = persistence.loadLog();
         entries.addAll(loadedEntries);
+        if (!entries.isEmpty()) {
+            // A compacted log starts after the snapshot; the snapshot term is filled in
+            // by restoreSnapshotMeta() once the snapshot itself has been loaded.
+            snapshotIndex = entries.get(0).getIndex() - 1;
+        }
 
         logger.info("RaftLog initialized for node {}: {} entries loaded from disk", nodeId, entries.size());
+    }
+
+    private int offset(long index) {
+        return (int) (index - snapshotIndex - 1);
+    }
+
+    private long getLastIndexUnlocked() {
+        return snapshotIndex + entries.size();
     }
 
     /**
@@ -55,6 +72,10 @@ public class RaftLog {
     public void append(LogEntry entry) {
         lock.writeLock().lock();
         try {
+            if (entry.getIndex() != getLastIndexUnlocked() + 1) {
+                throw new IllegalStateException("Out of order append: index " + entry.getIndex()
+                        + " after " + getLastIndexUnlocked());
+            }
             entries.add(entry);
             persistence.appendEntry(entry);
             logger.debug("Appended entry: {}", entry);
@@ -67,16 +88,35 @@ public class RaftLog {
      * Get a log entry at a specific index
      *
      * @param index The index (1-based)
-     * @return The log entry, or null if index is out of bounds
+     * @return The log entry, or null if it is compacted or out of bounds
      */
     public LogEntry getEntry(long index) {
         lock.readLock().lock();
         try {
-            if (index < 1 || index > entries.size()) {
+            if (index <= snapshotIndex || index > getLastIndexUnlocked()) {
                 return null;
             }
-            // Convert 1-based index to 0-based array index
-            return entries.get((int) (index - 1));
+            return entries.get(offset(index));
+        } finally {
+            lock.readLock().unlock();
+        }
+    }
+
+    /**
+     * Term of the entry at index, including the snapshot boundary.
+     *
+     * @return the term, or -1 if the index is compacted away or beyond the log
+     */
+    public int getTermAt(long index) {
+        lock.readLock().lock();
+        try {
+            if (index == snapshotIndex) {
+                return snapshotTerm;
+            }
+            if (index < snapshotIndex || index > getLastIndexUnlocked()) {
+                return -1;
+            }
+            return entries.get(offset(index)).getTerm();
         } finally {
             lock.readLock().unlock();
         }
@@ -89,14 +129,21 @@ public class RaftLog {
      * @return List of entries from index onwards
      */
     public List<LogEntry> getEntriesSince(long index) {
+        return getEntries(index, Integer.MAX_VALUE);
+    }
+
+    /**
+     * Get at most max entries starting at index (inclusive).
+     */
+    public List<LogEntry> getEntries(long index, int max) {
         lock.readLock().lock();
         try {
-            if (index < 1 || index > entries.size() + 1) {
+            if (index <= snapshotIndex || index > getLastIndexUnlocked()) {
                 return new ArrayList<>();
             }
-            // Convert 1-based index to 0-based array index
-            int startIdx = (int) (index - 1);
-            return new ArrayList<>(entries.subList(startIdx, entries.size()));
+            int start = offset(index);
+            int end = (int) Math.min(entries.size(), (long) start + max);
+            return new ArrayList<>(entries.subList(start, end));
         } finally {
             lock.readLock().unlock();
         }
@@ -111,18 +158,13 @@ public class RaftLog {
     public void deleteEntriesFrom(long index) {
         lock.writeLock().lock();
         try {
-            if (index < 1 || index > entries.size()) {
+            if (index <= snapshotIndex || index > getLastIndexUnlocked()) {
                 return;
             }
-
-            // Remove entries from in-memory list
-            int startIdx = (int) (index - 1);
-            int removed = entries.size() - startIdx;
-            entries.subList(startIdx, entries.size()).clear();
-
-            // Truncate persistent log
-            persistence.truncate(index);
-
+            int start = offset(index);
+            int removed = entries.size() - start;
+            entries.subList(start, entries.size()).clear();
+            persistence.rewrite(entries);
             logger.info("Deleted {} entries from index {}", removed, index);
         } finally {
             lock.writeLock().unlock();
@@ -132,12 +174,12 @@ public class RaftLog {
     /**
      * Get the index of the last entry in the log
      *
-     * @return The last index, or 0 if log is empty
+     * @return The last index, or the snapshot index if no entries follow it
      */
     public long getLastIndex() {
         lock.readLock().lock();
         try {
-            return entries.size();
+            return getLastIndexUnlocked();
         } finally {
             lock.readLock().unlock();
         }
@@ -146,13 +188,13 @@ public class RaftLog {
     /**
      * Get the term of the last entry in the log
      *
-     * @return The last term, or 0 if log is empty
+     * @return The last term, or the snapshot term if no entries follow it
      */
     public int getLastTerm() {
         lock.readLock().lock();
         try {
             if (entries.isEmpty()) {
-                return 0;
+                return snapshotTerm;
             }
             return entries.get(entries.size() - 1).getTerm();
         } finally {
@@ -161,26 +203,34 @@ public class RaftLog {
     }
 
     /**
-     * Check if this log is at least as up-to-date as the given log indices
-     * Used during leader election to determine if a candidate's log is acceptable
+     * Check if a candidate's log is at least as up-to-date as this log (Raft §5.4.1).
      *
      * @param lastLogIndex The candidate's last log index
      * @param lastLogTerm The candidate's last log term
-     * @return true if this log is at least as up-to-date
+     * @return true if the candidate's log is at least as up-to-date as ours
      */
     public boolean isUpToDate(long lastLogIndex, int lastLogTerm) {
         lock.readLock().lock();
         try {
             int ourLastTerm = getLastTerm();
-            long ourLastIndex = getLastIndex();
+            long ourLastIndex = getLastIndexUnlocked();
 
             // Higher term wins
             if (lastLogTerm != ourLastTerm) {
-                return lastLogTerm >= ourLastTerm;
+                return lastLogTerm > ourLastTerm;
             }
 
             // Same term: longer log wins
             return lastLogIndex >= ourLastIndex;
+        } finally {
+            lock.readLock().unlock();
+        }
+    }
+
+    public long getSnapshotIndex() {
+        lock.readLock().lock();
+        try {
+            return snapshotIndex;
         } finally {
             lock.readLock().unlock();
         }
@@ -197,7 +247,7 @@ public class RaftLog {
      * Set the commit index
      * The commit index should only increase
      */
-    public void setCommitIndex(long commitIndex) {
+    public synchronized void setCommitIndex(long commitIndex) {
         if (commitIndex > this.commitIndex) {
             long oldCommitIndex = this.commitIndex;
             this.commitIndex = commitIndex;
@@ -216,7 +266,7 @@ public class RaftLog {
      * Set the last applied index
      * The last applied index should only increase
      */
-    public void setLastApplied(long lastApplied) {
+    public synchronized void setLastApplied(long lastApplied) {
         if (lastApplied > this.lastApplied) {
             long oldLastApplied = this.lastApplied;
             this.lastApplied = lastApplied;
@@ -225,42 +275,81 @@ public class RaftLog {
     }
 
     /**
-     * Get the total number of entries in the log.
+     * Number of entries held in the log (i.e. not yet compacted into a snapshot).
      * Used by snapshot manager to determine when to create snapshots.
-     *
-     * @return The number of log entries
      */
     public long getLogSize() {
-        lock.readLock().lock();
+        return size();
+    }
+
+    /**
+     * Compact the log: drop every entry up to and including upToIndex, which a
+     * snapshot now covers, and rewrite the on-disk log without them.
+     *
+     * @return The number of entries deleted
+     */
+    public int compact(long upToIndex, int upToTerm) {
+        lock.writeLock().lock();
         try {
-            return entries.size();
+            if (upToIndex <= snapshotIndex) {
+                return 0;
+            }
+            int deleted = (int) Math.min(entries.size(), upToIndex - snapshotIndex);
+            entries.subList(0, deleted).clear();
+            snapshotIndex = upToIndex;
+            snapshotTerm = upToTerm;
+            persistence.rewrite(entries);
+            logger.info("Compacted {} log entries up to index {}", deleted, upToIndex);
+            return deleted;
         } finally {
-            lock.readLock().unlock();
+            lock.writeLock().unlock();
         }
     }
 
     /**
-     * Delete all log entries up to and including the given index.
-     * Used after creating a snapshot to compact the log.
-     *
-     * @param upToIndex The index up to which entries should be deleted (inclusive)
-     * @return The number of entries deleted
+     * Called on startup after a snapshot is loaded from disk: entries the snapshot
+     * covers are dropped (they may still be on disk if we crashed mid-compaction).
      */
-    public int deleteEntriesUpTo(long upToIndex) {
+    public void restoreSnapshotMeta(long index, int term) {
         lock.writeLock().lock();
         try {
-            int deletedCount = 0;
-            // Remove entries from the beginning up to upToIndex
-            // Since entries are 1-indexed, we need to remove entries[0] through entries[upToIndex-1]
-            while (!entries.isEmpty() && entries.get(0).getIndex() <= upToIndex) {
-                entries.remove(0);
-                deletedCount++;
+            int drop = (int) Math.max(0, Math.min(entries.size(), index - snapshotIndex));
+            entries.subList(0, drop).clear();
+            snapshotIndex = index;
+            snapshotTerm = term;
+            if (drop > 0) {
+                persistence.rewrite(entries);
             }
-            logger.info("Deleted {} log entries up to index {}", deletedCount, upToIndex);
-            return deletedCount;
         } finally {
             lock.writeLock().unlock();
         }
+        setCommitIndex(index);
+        setLastApplied(index);
+    }
+
+    /**
+     * Install a snapshot received from the leader (Raft §7). If our log has an entry
+     * matching the snapshot's last entry, the entries after it are kept; otherwise
+     * the whole log is discarded.
+     */
+    public void installSnapshot(long index, int term) {
+        lock.writeLock().lock();
+        try {
+            boolean matches = index > snapshotIndex && index <= getLastIndexUnlocked()
+                    && entries.get(offset(index)).getTerm() == term;
+            if (matches) {
+                entries.subList(0, offset(index) + 1).clear();
+            } else {
+                entries.clear();
+            }
+            snapshotIndex = index;
+            snapshotTerm = term;
+            persistence.rewrite(entries);
+        } finally {
+            lock.writeLock().unlock();
+        }
+        setCommitIndex(index);
+        setLastApplied(index);
     }
 
     /**

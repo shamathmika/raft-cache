@@ -1,0 +1,18 @@
+node:
+  id: node4
+  raftPort: 9004   # gRPC: Raft RPCs + client API
+  httpPort: 8084   # REST / dashboard
+  dataDir: data/node-node4
+
+cluster:
+  nodes:
+    - id: node1
+      raftAddress: localhost:9001
+    - id: node2
+      raftAddress: localhost:9002
+    - id: node3
+      raftAddress: localhost:9003
+    - id: node4
+      raftAddress: localhost:9004
+    - id: node5
+      raftAddress: localhost:9005

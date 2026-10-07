@@ -27,6 +27,8 @@ NODES = {
     "node1": {"config": "config/node1.yaml", "port": 8081},
     "node2": {"config": "config/node2.yaml", "port": 8082},
     "node3": {"config": "config/node3.yaml", "port": 8083},
+    "node4": {"config": "config/node4.yaml", "port": 8084},
+    "node5": {"config": "config/node5.yaml", "port": 8085},
 }
 
 
@@ -198,7 +200,7 @@ if __name__ == "__main__":
     print("=" * 50)
     print("Endpoints:")
     print("  GET  /status         - Get status of all nodes")
-    print("  POST /start/<node>   - Start a node (node1, node2, node3)")
+    print("  POST /start/<node>   - Start a node (node1 .. node5)")
     print("  POST /stop/<node>    - Stop a node")
     print("  POST /restart/<node> - Restart a node")
     print("  POST /start-all      - Start all nodes")

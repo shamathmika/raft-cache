@@ -101,49 +101,33 @@ public class LogPersistence {
     }
 
     /**
-     * Truncate the log file, keeping only entries before the given index
-     * This is used when resolving log conflicts (follower has conflicting entries)
-     *
-     * @param fromIndex Delete all entries from this index onwards (inclusive)
+     * Replace the log file with exactly the given entries.
+     * Used when resolving log conflicts and after snapshot compaction.
      */
-    public synchronized void truncate(long fromIndex) {
-        logger.info("Truncating log from index {}", fromIndex);
-
+    public synchronized void rewrite(List<LogEntry> entries) {
         try {
             // Close current writer
             if (writer != null) {
                 writer.close();
             }
 
-            // Load all entries
-            List<LogEntry> allEntries = loadLog();
-
-            // Create temporary file
+            // Write the surviving entries to a temp file, then atomically swap it in
             Path tempFile = dataDir.resolve("raft.log.tmp");
-
-            // Write entries before fromIndex to temp file
             try (BufferedWriter tempWriter = new BufferedWriter(new FileWriter(tempFile.toFile()))) {
-                int kept = 0;
-                for (LogEntry entry : allEntries) {
-                    if (entry.getIndex() < fromIndex) {
-                        tempWriter.write(entry.toJson());
-                        tempWriter.newLine();
-                        kept++;
-                    }
+                for (LogEntry entry : entries) {
+                    tempWriter.write(entry.toJson());
+                    tempWriter.newLine();
                 }
-                tempWriter.flush();
-                logger.info("Truncated log: kept {} entries, removed entries from index {}", kept, fromIndex);
             }
-
-            // Replace original file with temp file
-            Files.move(tempFile, logFilePath, StandardCopyOption.REPLACE_EXISTING);
+            Files.move(tempFile, logFilePath, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            logger.info("Rewrote log file with {} entries", entries.size());
 
             // Reopen writer in append mode
             writer = new BufferedWriter(new FileWriter(logFilePath.toFile(), true));
 
         } catch (IOException e) {
-            logger.error("Failed to truncate log from index {}", fromIndex, e);
-            throw new RuntimeException("Failed to truncate log", e);
+            logger.error("Failed to rewrite log file", e);
+            throw new RuntimeException("Failed to rewrite log", e);
         }
     }
 

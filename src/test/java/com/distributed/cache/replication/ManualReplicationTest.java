@@ -1,5 +1,6 @@
 package com.distributed.cache.replication;
 
+import com.distributed.cache.raft.LocalCluster;
 import com.distributed.cache.raft.RaftNode;
 import com.distributed.cache.raft.RaftState;
 import com.distributed.cache.store.KeyValueStore;
@@ -9,8 +10,6 @@ import org.junit.jupiter.api.Test;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.util.HashMap;
-import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -28,58 +27,25 @@ import static org.junit.jupiter.api.Assertions.*;
 public class ManualReplicationTest {
     private static final Logger logger = LoggerFactory.getLogger(ManualReplicationTest.class);
 
+    private LocalCluster cluster;
     private RaftNode node1;
     private RaftNode node2;
     private RaftNode node3;
 
     @BeforeEach
-    public void setUp() throws InterruptedException {
+    public void setUp() throws Exception {
         logger.info("=== Setting up 3-node Raft cluster ===");
-
-        // Create nodes
-        node1 = new RaftNode("node1", 7001);
-        node2 = new RaftNode("node2", 7002);
-        node3 = new RaftNode("node3", 7003);
-
-        // Configure peers
-        Map<String, String> peers1 = new HashMap<>();
-        peers1.put("node2", "localhost:7002");
-        peers1.put("node3", "localhost:7003");
-
-        Map<String, String> peers2 = new HashMap<>();
-        peers2.put("node1", "localhost:7001");
-        peers2.put("node3", "localhost:7003");
-
-        Map<String, String> peers3 = new HashMap<>();
-        peers3.put("node1", "localhost:7001");
-        peers3.put("node2", "localhost:7002");
-
-        node1.configurePeers(peers1);
-        node2.configurePeers(peers2);
-        node3.configurePeers(peers3);
-
-        // Start nodes
-        logger.info("Starting node1...");
-        node1.start();
-        Thread.sleep(100);
-
-        logger.info("Starting node2...");
-        node2.start();
-        Thread.sleep(100);
-
-        logger.info("Starting node3...");
-        node3.start();
-        Thread.sleep(100);
-
+        cluster = new LocalCluster("manual", 3);
+        node1 = cluster.node(0);
+        node2 = cluster.node(1);
+        node3 = cluster.node(2);
         logger.info("All nodes started. Waiting for leader election...");
     }
 
     @AfterEach
     public void tearDown() {
         logger.info("=== Shutting down cluster ===");
-        if (node1 != null) node1.shutdown();
-        if (node2 != null) node2.shutdown();
-        if (node3 != null) node3.shutdown();
+        cluster.close();
     }
 
     @Test
@@ -96,11 +62,11 @@ public class ManualReplicationTest {
 
         // Perform PUT operation
         logger.info("Performing PUT operation: key1 = value1");
-        CompletableFuture<String> putFuture = leaderStore.put("key1", "value1", "test-client", 1);
+        CompletableFuture<Long> putFuture = leaderStore.put("key1", "value1", "test-client", 1);
 
-        // Wait for the PUT to complete
-        String result = putFuture.get();
-        assertEquals("value1", result);
+        // Wait for the PUT to commit; it returns the log index it committed at
+        long index = putFuture.get();
+        assertTrue(index > 0);
         logger.info("PUT operation completed successfully");
 
         // Wait for replication (2 seconds)
@@ -127,8 +93,7 @@ public class ManualReplicationTest {
         // Perform another PUT
         logger.info("Performing second PUT operation: key2 = value2");
         putFuture = leaderStore.put("key2", "value2", "test-client", 2);
-        result = putFuture.get();
-        assertEquals("value2", result);
+        assertEquals(index + 1, putFuture.get());
 
         // Wait for replication
         Thread.sleep(2000);

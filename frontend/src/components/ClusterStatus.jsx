@@ -33,7 +33,9 @@ const ClusterStatus = ({ nodes }) => {
     const nodeConfigs = [
       { id: 'node1', port: 8081 },
       { id: 'node2', port: 8082 },
-      { id: 'node3', port: 8083 }
+      { id: 'node3', port: 8083 },
+      { id: 'node4', port: 8084 },
+      { id: 'node5', port: 8085 }
     ]
 
     const fetchCaches = async () => {
